@@ -53,6 +53,7 @@ type Environment string
 
 const (
 	TokenURL                        = "https://accounts.google.com/o/oauth2/token"
+	envGKEPDCSIVersion              = "GKE_PDCSI_VERSION"
 	diskSourceURITemplateSingleZone = "projects/%s/zones/%s/disks/%s"       // {gce.projectID}/zones/{disk.Zone}/disks/{disk.Name}"
 	diskSourceURITemplateRegional   = "projects/%s/regions/%s/disks/%s"     //{gce.projectID}/regions/{disk.Region}/disks/repd"
 	diskTypeURITemplateSingleZone   = "projects/%s/zones/%s/diskTypes/%s"   // {gce.projectID}/zones/{disk.Zone}/diskTypes/{disk.Type}"
@@ -469,6 +470,13 @@ func authOpts(ctx context.Context, credsJSON []byte, tokenSource oauth2.TokenSou
 	return []option.ClientOption{option.WithHTTPClient(client)}, nil
 }
 
+func computeUserAgent(vendorVersion string) string {
+	if v := strings.TrimSpace(os.Getenv(envGKEPDCSIVersion)); v != "" {
+		return fmt.Sprintf("GCE CSI Driver/%s (gke-pd-csi/%s)", vendorVersion, v)
+	}
+	return fmt.Sprintf("GCE CSI Driver/%s (%s %s)", vendorVersion, runtime.GOOS, runtime.GOARCH)
+}
+
 func createAlphaCloudService(ctx context.Context, vendorVersion string, credsJSON []byte, tokenSource oauth2.TokenSource, computeEndpoint *url.URL, computeEnvironment Environment, failCloseOnAuthError bool, timeout time.Duration, universeDomain string) (*computealpha.Service, error) {
 	computeOpts, err := getComputeVersion(ctx, credsJSON, tokenSource, computeEndpoint, computeEnvironment, GCEAPIVersionAlpha, timeout, universeDomain)
 	if err != nil {
@@ -481,7 +489,7 @@ func createAlphaCloudService(ctx context.Context, vendorVersion string, credsJSO
 	if err != nil {
 		return nil, err
 	}
-	service.UserAgent = fmt.Sprintf("GCE CSI Driver/%s (%s %s)", vendorVersion, runtime.GOOS, runtime.GOARCH)
+	service.UserAgent = computeUserAgent(vendorVersion)
 	return service, nil
 }
 
@@ -497,7 +505,7 @@ func createBetaCloudService(ctx context.Context, vendorVersion string, credsJSON
 	if err != nil {
 		return nil, err
 	}
-	service.UserAgent = fmt.Sprintf("GCE CSI Driver/%s (%s %s)", vendorVersion, runtime.GOOS, runtime.GOARCH)
+	service.UserAgent = computeUserAgent(vendorVersion)
 	return service, nil
 }
 
@@ -513,7 +521,7 @@ func createCloudService(ctx context.Context, vendorVersion string, credsJSON []b
 	if err != nil {
 		return nil, err
 	}
-	service.UserAgent = fmt.Sprintf("GCE CSI Driver/%s (%s %s)", vendorVersion, runtime.GOOS, runtime.GOARCH)
+	service.UserAgent = computeUserAgent(vendorVersion)
 	return service, nil
 }
 
