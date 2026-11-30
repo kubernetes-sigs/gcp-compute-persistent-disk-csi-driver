@@ -18,7 +18,7 @@ package gceGCEDriver
 import (
 	"context"
 	"fmt"
-	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -30,25 +30,14 @@ import (
 	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/parameters"
 )
 
-func createSocketFile() (string, func(), error) {
-	tmpDir, err := os.MkdirTemp("", "socket-dir")
-	if err != nil {
-		return "", nil, fmt.Errorf("failed to create temporary socket directory: %v", err)
-	}
-	cleanup := func() {
-		os.RemoveAll(tmpDir)
-	}
-	socketFile := fmt.Sprintf("%s/test.sock", tmpDir)
-	return socketFile, cleanup, nil
+func createSocketFile(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(t.TempDir(), "test.sock")
 }
 
-func createServerClient(mm *metrics.MetricsManager, socketFile string, seedDisks []*gce.CloudDisk) (*grpc.ClientConn, error) {
+func createServerClient(t *testing.T, mm *metrics.MetricsManager, socketFile string, seedDisks []*gce.CloudDisk) (*grpc.ClientConn, error) {
+	t.Helper()
 	socketEndpoint := fmt.Sprintf("unix:%s", socketFile)
-	file, err := os.Create(socketFile)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create temporary socket file: %v", err)
-	}
-	file.Close()
 
 	metricsPath := "/metrics"
 	metricEndpoint := "localhost:0" // random port
@@ -71,30 +60,30 @@ func createServerClient(mm *metrics.MetricsManager, socketFile string, seedDisks
 		return nil, fmt.Errorf("failed to setup GCE Driver: %v", err)
 	}
 
-	if err != nil {
-		return nil, fmt.Errorf("failed to create volume %v", err)
-	}
 	server.Start(socketEndpoint, gceDriver.ids, gceDriver.cs, gceDriver.ns)
+	t.Cleanup(func() {
+		server.Stop()
+		server.Wait()
+	})
 
 	conn, err := grpc.Dial(
 		socketEndpoint,
 		grpc.WithInsecure(),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create client connection")
+		return nil, fmt.Errorf("failed to create client connection: %v", err)
 	}
+	t.Cleanup(func() {
+		conn.Close()
+	})
 	return conn, nil
 }
 
 func TestServerCreateVolumeMetric(t *testing.T) {
 	mm := metrics.NewMetricsManager()
 	mm.ResetMetrics()
-	socketFile, cleanup, err := createSocketFile()
-	if err != nil {
-		t.Fatalf("Failed to create socket file: %v", err)
-	}
-	defer cleanup()
-	conn, err := createServerClient(&mm, socketFile, nil)
+	socketFile := createSocketFile(t)
+	conn, err := createServerClient(t, &mm, socketFile, nil)
 	if err != nil {
 		t.Fatalf("Failed to create server client: %v", err)
 	}
@@ -139,12 +128,8 @@ func TestServerValidateVolumeCapabilitiesMetric(t *testing.T) {
 	seedDisks := []*gce.CloudDisk{
 		createZonalCloudDisk(name),
 	}
-	socketFile, cleanup, err := createSocketFile()
-	if err != nil {
-		t.Fatalf("Failed to create socket file: %v", err)
-	}
-	defer cleanup()
-	conn, err := createServerClient(&mm, socketFile, seedDisks)
+	socketFile := createSocketFile(t)
+	conn, err := createServerClient(t, &mm, socketFile, seedDisks)
 	if err != nil {
 		t.Fatalf("Failed to create server client: %v", err)
 	}
@@ -181,12 +166,8 @@ func TestServerValidateVolumeCapabilitiesMetric(t *testing.T) {
 func TestServerGetPluginInfoMetric(t *testing.T) {
 	mm := metrics.NewMetricsManager()
 	mm.ResetMetrics()
-	socketFile, cleanup, err := createSocketFile()
-	if err != nil {
-		t.Fatalf("Failed to create socket file: %v", err)
-	}
-	defer cleanup()
-	conn, err := createServerClient(&mm, socketFile, nil)
+	socketFile := createSocketFile(t)
+	conn, err := createServerClient(t, &mm, socketFile, nil)
 	if err != nil {
 		t.Fatalf("Failed to create server client: %v", err)
 	}
