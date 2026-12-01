@@ -24,37 +24,59 @@ import (
 	"k8s.io/klog/v2"
 )
 
-// defaultCloneThrottleInterval is the minimum spacing between concurrent
-// CreateVolume clone requests targeting the same source disk. GCE enforces
-// at most one clone operation per source disk every 30 seconds
-// (RESOURCE_OPERATION_RATE_EXCEEDED); adding a 2-second buffer avoids
-// boundary collisions from API/RPC latency.
-const defaultCloneThrottleInterval = 32 * time.Second
+const (
+	// defaultCloneThrottleInterval is the minimum spacing between concurrent
+	// CreateVolume clone requests targeting the same source disk. GCE enforces
+	// at most one clone operation per source disk every 30 seconds
+	// (RESOURCE_OPERATION_RATE_EXCEEDED); adding a 2-second buffer avoids
+	// boundary collisions from API/RPC latency before GCE records the clone
+	// timestamp.
+	defaultCloneThrottleInterval = 32 * time.Second
+
+	// defaultMinCloneExecutionBudget is the minimum remaining context deadline
+	// required after waiting for a clone slot so requests do not sleep only to
+	// time out immediately during InsertDisk.
+	defaultMinCloneExecutionBudget = 15 * time.Second
+)
 
 // sourceCloneThrottle serializes and paces concurrent CreateVolume clone
 // requests that share the same source disk so they do not collide on GCE's
 // per-source-disk clone rate limit.
+//
+// Scope notes:
+//   - State is in-memory per active controller replica (sufficient under
+//     leader election; falls back to existing provisioner retries on failover).
+//   - Keyed by immediate sourceVolumeID rather than GCE's clone-tree
+//     progenitor; concurrent clones of different disks in the same clone tree
+//     fall back to existing provisioner retries.
 type sourceCloneThrottle struct {
-	mu          sync.Mutex
-	nextAllowed map[string]time.Time
-	interval    time.Duration
-	now         func() time.Time
+	mu                 sync.Mutex
+	nextAllowed        map[string]time.Time
+	interval           time.Duration
+	minExecutionBudget time.Duration
+	now                func() time.Time
 }
 
-func newSourceCloneThrottle(interval time.Duration) *sourceCloneThrottle {
+func newSourceCloneThrottle(interval, minExecutionBudget time.Duration) *sourceCloneThrottle {
 	return &sourceCloneThrottle{
-		nextAllowed: make(map[string]time.Time),
-		interval:    interval,
-		now:         time.Now,
+		nextAllowed:        make(map[string]time.Time),
+		interval:           interval,
+		minExecutionBudget: minExecutionBudget,
+		now:                time.Now,
 	}
 }
 
 // wait reserves the next available clone slot for sourceVolumeID and blocks
-// until that slot arrives. If the required wait would exceed ctx's deadline,
-// wait returns codes.ResourceExhausted immediately without reserving a slot.
+// until that slot arrives. If ctx is already canceled, it returns the context
+// error without reserving a slot. If a wait is required and would leave less
+// than minExecutionBudget before ctx's deadline, it returns
+// codes.ResourceExhausted immediately without reserving a slot.
 func (t *sourceCloneThrottle) wait(ctx context.Context, sourceVolumeID string) error {
 	if t == nil || t.interval <= 0 || sourceVolumeID == "" {
 		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return status.FromContextError(err).Err()
 	}
 
 	t.mu.Lock()
@@ -72,11 +94,13 @@ func (t *sourceCloneThrottle) wait(ctx context.Context, sourceVolumeID string) e
 	}
 	waitDur := slot.Sub(now)
 
-	if deadline, ok := ctx.Deadline(); ok && slot.After(deadline) {
-		t.mu.Unlock()
-		return status.Errorf(codes.ResourceExhausted,
-			"CreateVolume clone of source volume %q throttled: required wait %v exceeds context deadline",
-			sourceVolumeID, waitDur)
+	if waitDur > 0 {
+		if deadline, ok := ctx.Deadline(); ok && slot.Add(t.minExecutionBudget).After(deadline) {
+			t.mu.Unlock()
+			return status.Errorf(codes.ResourceExhausted,
+				"CreateVolume clone of source volume %q throttled: required wait %v leaves insufficient time before context deadline",
+				sourceVolumeID, waitDur)
+		}
 	}
 
 	t.nextAllowed[sourceVolumeID] = slot.Add(t.interval)
