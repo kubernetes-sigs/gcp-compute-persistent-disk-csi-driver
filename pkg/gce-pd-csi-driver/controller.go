@@ -1165,13 +1165,14 @@ func (gceCS *GCEControllerServer) pvBacksDisk(pv *v1.PersistentVolume, project s
 func (gceCS *GCEControllerServer) convertDiskType(ctx context.Context, project string, volKey *meta.Key, pvName string, volumeID string, existingDisk *gce.CloudDisk, params parameters.ModifyVolumeParameters) (*csi.ControllerModifyVolumeResponse, error) {
 	targetDiskType := *params.DiskType
 	currentDiskType := existingDisk.GetPDType()
-	intent := conversionIntent(targetDiskType, params.IOPS, params.Throughput)
+	intent := conversionIntent(targetDiskType, existingDisk.GetSizeGb(), params.IOPS, params.Throughput)
 
 	// A conversion already found to be infeasible is answered from the record
 	// rather than by asking GCE again, because the external-resizer keeps
 	// retrying an Infeasible modification. The record only applies to the exact
-	// request that produced it: a class that changes the type, IOPS or
-	// throughput, such as one correcting a typo, is tried afresh.
+	// request and disk size that produced it: a change in target type, disk
+	// size, IOPS or throughput (such as expanding the disk to meet an IOPS/GiB
+	// ceiling or correcting a typo) is tried afresh.
 	if infeasible, exists, err := k8sclient.GetPVAnnotation(ctx, pvName, constants.DiskTypeConversionInfeasibleKey); err != nil {
 		return nil, status.Errorf(codes.Unavailable, "cannot read the recorded conversion failure for volume %s: %v", volumeID, err)
 	} else if exists {
@@ -1224,7 +1225,7 @@ func (gceCS *GCEControllerServer) convertDiskType(ctx context.Context, project s
 		return nil, status.Errorf(codes.FailedPrecondition, "cannot convert volume %s from %s to %s while it is attached to %v, detach the volume to start the conversion", volumeID, currentDiskType, targetDiskType, users)
 	}
 
-	operation, sentIntent, err := gceCS.startDiskTypeConversion(ctx, project, volKey, pvName, currentDiskType, targetDiskType, params)
+	operation, sentIntent, err := gceCS.startDiskTypeConversion(ctx, project, volKey, pvName, currentDiskType, targetDiskType, existingDisk.GetSizeGb(), params)
 	if err != nil {
 		// A non-empty operation means GCE accepted the conversion but its durable
 		// state could not be recorded. Keep the volume fail-closed and let the
@@ -1273,9 +1274,13 @@ func (gceCS *GCEControllerServer) convertDiskType(ctx context.Context, project s
 }
 
 // conversionIntent identifies a requested conversion by everything GCE judges it
-// on: the target type and the IOPS and throughput the disk is to have.
-func conversionIntent(diskType string, iops, throughput *int64) string {
+// on: the target type, the disk's size in GiB (when positive), and the IOPS and
+// throughput the disk is to have.
+func conversionIntent(diskType string, sizeGb int64, iops, throughput *int64) string {
 	intent := "type=" + diskType
+	if sizeGb > 0 {
+		intent += fmt.Sprintf(",sizeGb=%d", sizeGb)
+	}
 	if iops != nil {
 		intent += fmt.Sprintf(",iops=%d", *iops)
 	}
@@ -1285,13 +1290,21 @@ func conversionIntent(diskType string, iops, throughput *int64) string {
 	return intent
 }
 
+func diskSizeGb(disk *gce.CloudDisk) int64 {
+	if disk == nil {
+		return 0
+	}
+	return disk.GetSizeGb()
+}
+
 // classConversionIntent is conversionIntent for the parameters of a
-// VolumeAttributesClass, or the empty string if the class asks for no type.
-func classConversionIntent(params parameters.ModifyVolumeParameters) string {
+// VolumeAttributesClass and disk size, or the empty string if the class asks
+// for no type.
+func classConversionIntent(params parameters.ModifyVolumeParameters, sizeGb int64) string {
 	if params.DiskType == nil {
 		return ""
 	}
-	return conversionIntent(*params.DiskType, params.IOPS, params.Throughput)
+	return conversionIntent(*params.DiskType, sizeGb, params.IOPS, params.Throughput)
 }
 
 // recordInfeasibleConversion records that the conversion a VolumeAttributesClass
@@ -1415,7 +1428,7 @@ func setRecordedConversionValue(annotations map[string]string, key string, value
 // The caller decides what a failure means for the operation it is serving, and
 // is responsible for the checks that depend on that context, such as whether the
 // disk is still attached.
-func (gceCS *GCEControllerServer) startDiskTypeConversion(ctx context.Context, project string, volKey *meta.Key, pvName string, currentDiskType, targetDiskType string, params parameters.ModifyVolumeParameters) (string, string, error) {
+func (gceCS *GCEControllerServer) startDiskTypeConversion(ctx context.Context, project string, volKey *meta.Key, pvName string, currentDiskType, targetDiskType string, sizeGb int64, params parameters.ModifyVolumeParameters) (string, string, error) {
 	klog.V(4).Infof("Converting disk %s from %s to %s", volKey.Name, currentDiskType, targetDiskType)
 
 	kubeClient, err := k8sclient.GetClient()
@@ -1482,7 +1495,7 @@ func (gceCS *GCEControllerServer) startDiskTypeConversion(ctx context.Context, p
 		gceCS.watchConversion(project, volKey, pvName, activeOperation)
 		return "", "", status.Errorf(codes.Unavailable, "disk %s is already being converted by operation %s", volKey.Name, activeOperation)
 	}
-	intent := conversionIntent(targetDiskType, params.IOPS, params.Throughput)
+	intent := conversionIntent(targetDiskType, sizeGb, params.IOPS, params.Throughput)
 
 	operation, err := gceCS.CloudProvider.ConvertDiskType(ctx, project, volKey, targetDiskType, requestID, params.IOPS, params.Throughput)
 	if err != nil {
@@ -1826,7 +1839,7 @@ func (gceCS *GCEControllerServer) finishFailedWatchedConversion(ctx context.Cont
 		return true
 	}
 	if isUnsupportedConversionIntentError(conversionErr) {
-		if err := gceCS.recordFailedConversion(ctx, volKey, pvName, operation, conversionErr); err != nil {
+		if err := gceCS.recordFailedConversion(ctx, project, volKey, pvName, operation, conversionErr); err != nil {
 			klog.Warningf("Could not record failed conversion of volume %s; still watching: %v", volKey.Name, err)
 			return false
 		}
@@ -1963,7 +1976,7 @@ func (gceCS *GCEControllerServer) requeueFailedConversion(ctx context.Context, v
 
 // recordFailedConversion clears the state of a conversion that ran and failed,
 // so that the volume is usable and the modification can be attempted again.
-func (gceCS *GCEControllerServer) recordFailedConversion(ctx context.Context, volKey *meta.Key, pvName string, operation string, conversionErr error) error {
+func (gceCS *GCEControllerServer) recordFailedConversion(ctx context.Context, project string, volKey *meta.Key, pvName string, operation string, conversionErr error) error {
 	// A conversion that is no longer the one recorded on the volume has been
 	// superseded, so its failure is not written: clearing the state here would
 	// release a volume whose newer conversion is still running.
@@ -1989,8 +2002,14 @@ func (gceCS *GCEControllerServer) recordFailedConversion(ctx context.Context, vo
 		iops, iopsErr := recordedConversionValue(pv.Annotations, constants.DiskTypeConversionRequestIopsKey)
 		throughput, throughputErr := recordedConversionValue(pv.Annotations, constants.DiskTypeConversionRequestThroughputKey)
 		if iopsErr == nil && throughputErr == nil {
+			var sizeGb int64
+			if gceCS.CloudProvider != nil {
+				if disk, diskErr := gceCS.CloudProvider.GetDisk(ctx, project, volKey); diskErr == nil {
+					sizeGb = diskSizeGb(disk)
+				}
+			}
 			set[constants.DiskTypeConversionInfeasibleKey] = conversionErr.Error()
-			set[constants.DiskTypeConversionInfeasibleIntentKey] = conversionIntent(target, iops, throughput)
+			set[constants.DiskTypeConversionInfeasibleIntentKey] = conversionIntent(target, sizeGb, iops, throughput)
 		}
 	}
 	if err := k8sclient.UpdatePVAnnotations(
@@ -2158,7 +2177,7 @@ func (gceCS *GCEControllerServer) checkNoConversionInProgress(ctx context.Contex
 			klog.V(4).Infof("Disk %s has a queued disk type conversion that is no longer requested, unblocking the %s: %s", volKey.Name, operation, cancelReason)
 			var err error
 			if infeasible {
-				gceCS.recordInfeasibleConversion(ctx, volKey, pvName, volKey.Name, cancelReason, classConversionIntent(params))
+				gceCS.recordInfeasibleConversion(ctx, volKey, pvName, volKey.Name, cancelReason, classConversionIntent(params, diskSizeGb(disk)))
 				finalOperation, finalExists, finalErr := k8sclient.GetPVAnnotation(ctx, pvName, constants.DiskTypeConversionOperationKey)
 				if finalErr != nil {
 					return status.Errorf(codes.Unavailable, "cannot safely %s disk %s after withdrawing an infeasible conversion: %v", operation, volKey.Name, finalErr)
@@ -2172,6 +2191,13 @@ func (gceCS *GCEControllerServer) checkNoConversionInProgress(ctx context.Contex
 			if err != nil {
 				return status.Errorf(codes.Unavailable, "cannot cancel queued conversion of disk %s: %v", volKey.Name, err)
 			}
+			return nil
+		}
+		// While the disk is still attached, a queued conversion without a request ID
+		// has not been submitted to GCE and cannot start until detach. Allowing online
+		// expansion here is safe because ControllerExpandVolume holds the exclusive
+		// volume lock across ResizeDisk, serializing with detach and runQueuedConversion.
+		if operation == "expand" && disk != nil && len(disk.GetUsers()) > 0 {
 			return nil
 		}
 	} else {
@@ -2453,7 +2479,7 @@ func (gceCS *GCEControllerServer) reconcileLatestVACAfterConversion(
 	if reason := gceCS.unconvertibleToTargetReason(volKey, disk, desiredDiskType, params); reason != "" {
 		klog.Errorf("Cannot convert disk %s from %s to %s: %s",
 			volKey.Name, currentDiskType, desiredDiskType, reason)
-		gceCS.recordInfeasibleConversion(ctx, volKey, pvName, volKey.Name, reason, classConversionIntent(params))
+		gceCS.recordInfeasibleConversion(ctx, volKey, pvName, volKey.Name, reason, classConversionIntent(params, diskSizeGb(disk)))
 		return nil
 	}
 
@@ -2482,7 +2508,7 @@ func (gceCS *GCEControllerServer) reconcileLatestVACAfterConversion(
 		volKey.Name, currentDiskType, desiredDiskType)
 
 	_, sentIntent, convertErr := gceCS.startDiskTypeConversion(ctx, project, volKey, pvName,
-		currentDiskType, desiredDiskType, params)
+		currentDiskType, desiredDiskType, diskSizeGb(disk), params)
 	if convertErr != nil {
 		if isUnsupportedConversionIntentError(convertErr) {
 			// Terminal error - don't retry
@@ -3380,7 +3406,7 @@ func (gceCS *GCEControllerServer) runQueuedConversion(ctx context.Context, proje
 		// Reissue exactly the persisted request ID and parameters. GCE returns
 		// the existing operation if the earlier call was accepted, and accepts
 		// it once if the driver stopped before sending it.
-		if _, sentIntent, err := gceCS.startDiskTypeConversion(ctx, project, volKey, pvName, disk.GetPDType(), target, parameters.ModifyVolumeParameters{}); err != nil {
+		if _, sentIntent, err := gceCS.startDiskTypeConversion(ctx, project, volKey, pvName, disk.GetPDType(), target, diskSizeGb(disk), parameters.ModifyVolumeParameters{}); err != nil {
 			klog.Warningf("Could not recover accepted conversion request for disk %s: %v", volKey.Name, err)
 			if isUnsupportedConversionIntentError(err) {
 				gceCS.recordInfeasibleConversion(ctx, volKey, pvName, volKey.Name,
@@ -3401,7 +3427,7 @@ func (gceCS *GCEControllerServer) runQueuedConversion(ctx context.Context, proje
 		// completed elsewhere is noticed.
 		klog.V(4).Infof("Cancelling the queued conversion of disk %s: %s", volKey.Name, cancelReason)
 		if infeasible {
-			gceCS.recordInfeasibleConversion(ctx, volKey, pvName, volKey.Name, cancelReason, classConversionIntent(params))
+			gceCS.recordInfeasibleConversion(ctx, volKey, pvName, volKey.Name, cancelReason, classConversionIntent(params, diskSizeGb(disk)))
 			return
 		}
 		if err := gceCS.cancelQueuedConversion(ctx, volKey, pvName, cancelReason); err != nil {
@@ -3434,7 +3460,7 @@ func (gceCS *GCEControllerServer) runQueuedConversion(ctx context.Context, proje
 		}
 	}
 
-	if _, sentIntent, err := gceCS.startDiskTypeConversion(ctx, project, volKey, pvName, currentDiskType, *params.DiskType, params); err != nil {
+	if _, sentIntent, err := gceCS.startDiskTypeConversion(ctx, project, volKey, pvName, currentDiskType, *params.DiskType, diskSizeGb(disk), params); err != nil {
 		if isUnsupportedConversionIntentError(err) {
 			// A terminal rejection must remain visible so a later retry does not
 			// submit the same infeasible request again.
