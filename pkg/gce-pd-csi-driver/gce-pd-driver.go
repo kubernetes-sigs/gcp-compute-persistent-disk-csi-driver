@@ -208,6 +208,7 @@ func NewControllerServer(gceDriver *GCEDriver, cloudProvider gce.GCECompute, err
 		nodeTopologyGetter:          args.NodeTopologyGetter,
 		volumeEntriesSeen:           map[string]int{},
 		volumeLocks:                 volumeLocks,
+		cloneThrottle:               newSourceCloneThrottle(defaultCloneThrottleInterval),
 		errorBackoff:                newCsiErrorBackoff(errorBackoffInitialDuration, errorBackoffMaxDuration),
 		fallbackRequisiteZones:      fallbackRequisiteZones,
 		enableStoragePools:          enableStoragePools,
