@@ -10092,3 +10092,74 @@ func TestCreateVolumeUsesMutableDiskType(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateVolumeCapabilitiesDoesNotReturnSecrets(t *testing.T) {
+	disk := gce.CloudDiskFromV1(&compute.Disk{
+		Name:     name,
+		SelfLink: fmt.Sprintf("https://www.googleapis.com/compute/v1/projects/%s/zones/%s/disks/%s", project, zone, name),
+		Type:     stdDiskType,
+		Zone:     zone,
+	})
+	gceDriver := initGCEDriver(t, []*gce.CloudDisk{disk}, &GCEControllerServerArgs{})
+	req := &csi.ValidateVolumeCapabilitiesRequest{
+		VolumeId:           testVolumeID,
+		VolumeCapabilities: stdVolCaps,
+		Parameters:         stdParams,
+	}
+
+	// The request is valid without secrets, so that the validation below can
+	// only fail because of them.
+	resp, err := gceDriver.cs.ValidateVolumeCapabilities(context.Background(), req)
+	if err != nil {
+		t.Fatalf("ValidateVolumeCapabilities returned unexpected error: %v", err)
+	}
+	if resp.GetConfirmed() == nil {
+		t.Fatalf("ValidateVolumeCapabilities did not confirm a request without secrets: %s", resp.GetMessage())
+	}
+
+	req.Secrets = map[string]string{"password": "t0p-Secret"}
+	resp, err = gceDriver.cs.ValidateVolumeCapabilities(context.Background(), req)
+	if err != nil {
+		t.Fatalf("ValidateVolumeCapabilities returned unexpected error: %v", err)
+	}
+	if resp.GetConfirmed() != nil {
+		t.Errorf("ValidateVolumeCapabilities confirmed a request with secrets")
+	}
+	for _, secret := range []string{"password", "t0p-Secret"} {
+		if strings.Contains(resp.GetMessage(), secret) {
+			t.Errorf("ValidateVolumeCapabilities returned %q in its message: %s", secret, resp.GetMessage())
+		}
+	}
+}
+
+func TestMultiZoneVolumeCreationErrDoesNotContainSecrets(t *testing.T) {
+	gceDriver := initGCEDriver(t, nil, &GCEControllerServerArgs{})
+	gceDriver.cs.multiZoneVolumeHandleConfig.DiskTypes = []string{"hyperdisk-ml"}
+	gceDriver.cs.multiZoneVolumeHandleConfig.Enable = true
+
+	req := &csi.CreateVolumeRequest{
+		Name:               name,
+		CapacityRange:      stdCapRange,
+		VolumeCapabilities: stdVolCaps,
+		Parameters: map[string]string{
+			parameters.ParameterKeyType:                        "hyperdisk-ml",
+			parameters.ParameterKeyEnableMultiZoneProvisioning: "true",
+		},
+		// There are no zones in the topology and no fallback zones, so there is
+		// no zone to create a disk in.
+		AccessibilityRequirements: &csi.TopologyRequirement{},
+		Secrets:                   map[string]string{"password": "t0p-Secret"},
+	}
+	_, err := gceDriver.cs.CreateVolume(context.Background(), req)
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("CreateVolume returned error %v, want an error with code %v", err, codes.Internal)
+	}
+	if !strings.Contains(err.Error(), name) {
+		t.Errorf("CreateVolume error does not contain the volume name %q: %v", name, err)
+	}
+	for _, secret := range []string{"password", "t0p-Secret"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("CreateVolume error contains %q: %v", secret, err)
+		}
+	}
+}
