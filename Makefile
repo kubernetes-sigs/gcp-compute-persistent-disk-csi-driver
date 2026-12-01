@@ -189,7 +189,10 @@ ifndef GCE_PD_CSI_STAGING_VERSION
 endif
 
 init-buildx:
-	$(DOCKER) run --rm --privileged multiarch/qemu-user-static --reset --credential yes --persistent yes
+	# Uninstall existing qemu-* binfmt_misc handlers first, since binfmt --install
+	# skips architectures that are already registered (which would leave an older
+	# QEMU binary registered on machines that previously ran multiarch/qemu-user-static).
+	$(DOCKER) run --rm --privileged tonistiigi/binfmt --uninstall 'qemu-*' --install all
 	# Ensure we use a builder that can leverage it (the default on linux will not)
 	-$(DOCKER) buildx rm multiarch-multiplatform-builder
 	$(DOCKER) buildx create --use --name=multiarch-multiplatform-builder --driver-opt network=host --driver-opt image=moby/buildkit:v0.20.0
