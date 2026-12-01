@@ -101,6 +101,10 @@ type GCEControllerServer struct {
 	// Aborted error
 	volumeLocks *common.VolumeLocks
 
+	// Paces concurrent CreateVolume clones targeting the same source disk so
+	// they do not collide on GCE's 30s per-source-disk clone rate limit.
+	cloneThrottle *sourceCloneThrottle
+
 	// There are several kinds of errors that are immediately retried by either
 	// the CSI sidecars or the k8s control plane. The retries consume GCP api
 	// quota, eg by doing ListVolumes, and so backoff needs to be used to
@@ -864,6 +868,10 @@ func (gceCS *GCEControllerServer) createSingleDisk(ctx context.Context, req *csi
 			}
 			if !ready {
 				return nil, status.Errorf(codes.Aborted, "CreateVolume disk from source volume %v is not ready", sourceVolKey)
+			}
+
+			if err := gceCS.cloneThrottle.wait(ctx, volumeContentSourceVolumeID); err != nil {
+				return nil, err
 			}
 		}
 	}
