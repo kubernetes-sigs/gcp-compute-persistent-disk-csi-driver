@@ -118,8 +118,9 @@ const (
 	// retry can report it as InvalidArgument without asking GCE again.
 	DiskTypeConversionInfeasibleKey = "pdcsi.gke.io/disk-type-conversion-infeasible"
 	// DiskTypeConversionInfeasibleIntentKey scopes an infeasible reason to the
-	// request that produced it: the target type and the requested IOPS and
-	// throughput. A request that differs in any of them is tried again.
+	// request that produced it: the target type, the disk's size in GiB, and the
+	// requested IOPS and throughput. A request that differs in any of them is
+	// tried again.
 	DiskTypeConversionInfeasibleIntentKey = "pdcsi.gke.io/disk-type-conversion-infeasible-intent"
 
 	// Conversion States

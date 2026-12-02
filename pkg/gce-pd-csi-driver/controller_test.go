@@ -2943,7 +2943,7 @@ func TestStartDiskTypeConversionRequiresDurableState(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Failed to convert volume ID: %v", err)
 			}
-			_, _, err = gceDriver.cs.startDiskTypeConversion(context.Background(), project, volKey, volKey.Name, "pd-balanced", "hyperdisk-balanced", parameters.ModifyVolumeParameters{})
+			_, _, err = gceDriver.cs.startDiskTypeConversion(context.Background(), project, volKey, volKey.Name, "pd-balanced", "hyperdisk-balanced", 0, parameters.ModifyVolumeParameters{})
 			if err == nil {
 				t.Fatal("startDiskTypeConversion succeeded despite a required PV state failure")
 			}
@@ -2997,7 +2997,7 @@ func TestStartDiskTypeConversionRetriesConflictingStateUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to convert volume ID: %v", err)
 	}
-	operation, _, err := gceDriver.cs.startDiskTypeConversion(context.Background(), project, volKey, volKey.Name, "pd-balanced", "hyperdisk-balanced", parameters.ModifyVolumeParameters{})
+	operation, _, err := gceDriver.cs.startDiskTypeConversion(context.Background(), project, volKey, volKey.Name, "pd-balanced", "hyperdisk-balanced", 0, parameters.ModifyVolumeParameters{})
 	if err != nil {
 		t.Fatalf("startDiskTypeConversion failed after a single conflict: %v", err)
 	}
@@ -3081,13 +3081,13 @@ func TestStartDiskTypeConversionReusesRequestIDWhenOperationWriteFails(t *testin
 	if err != nil {
 		t.Fatalf("Failed to convert volume ID: %v", err)
 	}
-	firstOperation, _, firstErr := gceDriver.cs.startDiskTypeConversion(context.Background(), project, volKey, volKey.Name, "pd-balanced", "hyperdisk-balanced", parameters.ModifyVolumeParameters{})
+	firstOperation, _, firstErr := gceDriver.cs.startDiskTypeConversion(context.Background(), project, volKey, volKey.Name, "pd-balanced", "hyperdisk-balanced", 0, parameters.ModifyVolumeParameters{})
 	if firstErr == nil || firstOperation == "" {
 		t.Fatalf("first conversion = %q, %v; want accepted operation plus PV write error", firstOperation, firstErr)
 	}
 	gceDriver.cs.stopConversionWatcher(volKey)
 
-	secondOperation, _, err := gceDriver.cs.startDiskTypeConversion(context.Background(), project, volKey, volKey.Name, "pd-balanced", "hyperdisk-balanced", parameters.ModifyVolumeParameters{})
+	secondOperation, _, err := gceDriver.cs.startDiskTypeConversion(context.Background(), project, volKey, volKey.Name, "pd-balanced", "hyperdisk-balanced", 0, parameters.ModifyVolumeParameters{})
 	if err != nil {
 		t.Fatalf("retrying conversion after operation URL write failure: %v", err)
 	}
@@ -7719,7 +7719,7 @@ func TestRunQueuedConversion(t *testing.T) {
 			objects:             []runtime.Object{pv(), pvc(&className), vac(map[string]string{"type": "hyperdisk-throughput", "iops": "3000"})},
 			expConvertCalled:    false,
 			expStillQueued:      false,
-			expInfeasibleIntent: "type=hyperdisk-throughput,iops=3000",
+			expInfeasibleIntent: "type=hyperdisk-throughput,sizeGb=200,iops=3000",
 			retryParams:         map[string]string{"type": "hyperdisk-throughput", "iops": "3000"},
 			expInfeasibleReason: "IOPS cannot be specified",
 		},
@@ -7731,7 +7731,7 @@ func TestRunQueuedConversion(t *testing.T) {
 			convertErr:          conversionAPIError(400, "DISK_TYPE_CONVERSION_UNSUPPORTED", "unsupported conversion"),
 			expConvertCalled:    true,
 			expStillQueued:      false,
-			expInfeasibleIntent: "type=hyperdisk-throughput",
+			expInfeasibleIntent: "type=hyperdisk-throughput,sizeGb=200",
 			retryParams:         map[string]string{"type": "hyperdisk-throughput"},
 			expInfeasibleReason: "unsupported conversion",
 		},
@@ -8958,7 +8958,7 @@ func TestTerminalConversionFailurePreventsRetryForSameTarget(t *testing.T) {
 		t.Fatalf("Failed to convert volume ID: %v", err)
 	}
 	failure := conversionAPIError(400, "DISK_TYPE_CONVERSION_UNSUPPORTED", "unsupported conversion")
-	if err := gceDriver.cs.recordFailedConversion(context.Background(), volKey, volKey.Name, operation, failure); err != nil {
+	if err := gceDriver.cs.recordFailedConversion(context.Background(), project, volKey, volKey.Name, operation, failure); err != nil {
 		t.Fatalf("recordFailedConversion returned an error: %v", err)
 	}
 
@@ -8966,8 +8966,8 @@ func TestTerminalConversionFailurePreventsRetryForSameTarget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to get PV after terminal failure: %v", err)
 	}
-	if got := pv.Annotations[constants.DiskTypeConversionInfeasibleIntentKey]; got != "type="+target {
-		t.Fatalf("infeasible intent = %q; want %q", got, "type="+target)
+	if got := pv.Annotations[constants.DiskTypeConversionInfeasibleIntentKey]; got != "type="+target+",sizeGb=200" {
+		t.Fatalf("infeasible intent = %q; want %q", got, "type="+target+",sizeGb=200")
 	}
 	if got := pv.Annotations[constants.DiskTypeConversionInfeasibleKey]; !strings.Contains(got, failure.Error()) {
 		t.Fatalf("infeasible reason = %q; want it to contain %q", got, failure)
@@ -9333,8 +9333,8 @@ func TestInfeasibleVACDuringConversionCompletionIsRecordedBeforeUnblocking(t *te
 	if err != nil {
 		t.Fatalf("Failed to read PV after reconciliation: %v", err)
 	}
-	if got := pv.Annotations[constants.DiskTypeConversionInfeasibleIntentKey]; got != "type=hyperdisk-throughput,iops=3000" {
-		t.Fatalf("infeasible intent = %q; want type=hyperdisk-throughput,iops=3000", got)
+	if got := pv.Annotations[constants.DiskTypeConversionInfeasibleIntentKey]; got != "type=hyperdisk-throughput,sizeGb=200,iops=3000" {
+		t.Fatalf("infeasible intent = %q; want type=hyperdisk-throughput,sizeGb=200,iops=3000", got)
 	}
 	if got := pv.Annotations[constants.DiskTypeConversionInfeasibleKey]; !strings.Contains(got, "IOPS cannot be specified") {
 		t.Fatalf("infeasible reason = %q; want an IOPS incompatibility", got)
@@ -9666,8 +9666,8 @@ func TestInfeasibleConversionIsReportedWithoutChangingTheClaim(t *testing.T) {
 	if got, exists := pv.Annotations[constants.DiskTypeConversionOperationKey]; exists {
 		t.Errorf("conversion state = %q; want the queued conversion cleared", got)
 	}
-	if got := pv.Annotations[constants.DiskTypeConversionInfeasibleIntentKey]; got != "type=hyperdisk-balanced,iops=999999" {
-		t.Errorf("infeasible intent = %q; want type=hyperdisk-balanced,iops=999999", got)
+	if got := pv.Annotations[constants.DiskTypeConversionInfeasibleIntentKey]; got != "type=hyperdisk-balanced,sizeGb=200,iops=999999" {
+		t.Errorf("infeasible intent = %q; want type=hyperdisk-balanced,sizeGb=200,iops=999999", got)
 	}
 	if err := gceDriver.cs.checkNoConversionInProgress(context.Background(), project, volKey, gce.CloudDiskFromV1(disk), "attach"); err != nil {
 		t.Errorf("attach is still blocked after the conversion was found infeasible: %v", err)
@@ -10091,4 +10091,346 @@ func TestCreateVolumeUsesMutableDiskType(t *testing.T) {
 			}
 		})
 	}
+}
+
+// sizeAwareConversionCloudProvider enforces GCE's real hyperdisk-balanced
+// IOPS-per-GiB ceiling (500 IOPS/GiB) based on the disk's current size at the
+// moment ConvertDiskType is called.
+type sizeAwareConversionCloudProvider struct {
+	*gce.FakeCloudProvider
+	convertCalls int
+}
+
+func (p *sizeAwareConversionCloudProvider) ConvertDiskType(
+	ctx context.Context,
+	proj string,
+	volKey *meta.Key,
+	targetDiskType, requestID string,
+	provisionedIops, provisionedThroughput *int64,
+) (string, error) {
+	p.convertCalls++
+	disk, err := p.GetDisk(ctx, proj, volKey)
+	if err != nil {
+		return "", err
+	}
+	if targetDiskType == "hyperdisk-balanced" && provisionedIops != nil && *provisionedIops > disk.GetSizeGb()*500 {
+		apiErr := conversionAPIError(400, "invalidParameter",
+			fmt.Sprintf("provisionedIops %d exceeds max %d for %dGiB hyperdisk-balanced",
+				*provisionedIops, disk.GetSizeGb()*500, disk.GetSizeGb()))
+		return "", gce.NewConversionStatusError(codes.InvalidArgument, apiErr)
+	}
+	return p.FakeCloudProvider.ConvertDiskType(ctx, proj, volKey, targetDiskType, requestID, provisionedIops, provisionedThroughput)
+}
+
+// TestSimultaneousResizeAndConversion_SizeGatedTargetConvergesInEitherOrder
+// verifies that patching PVC storage (50Gi -> 200Gi) and VAC
+// (type=hyperdisk-balanced, iops=50000) in a single update converges regardless
+// of which CSI RPC arrives first:
+//   - Order A (ExpandVolume first, ModifyVolume second): converges cleanly.
+//   - Order B (ModifyVolume first, ExpandVolume second, ModifyVolume retried):
+//     invalidates the 50Gi infeasible intent once the disk grows to 200Gi and
+//     converges cleanly.
+func TestSimultaneousResizeAndConversion_SizeGatedTargetConvergesInEitherOrder(t *testing.T) {
+	className := "vac-hdb-50k"
+	vac := &storagev1beta1.VolumeAttributesClass{
+		ObjectMeta: metav1.ObjectMeta{Name: className},
+		DriverName: driver,
+		Parameters: map[string]string{"type": "hyperdisk-balanced", "iops": "50000"},
+	}
+	modifyReq := &csi.ControllerModifyVolumeRequest{
+		VolumeId: testVolumeID,
+		MutableParameters: map[string]string{
+			"type": "hyperdisk-balanced",
+			"iops": "50000",
+		},
+	}
+	expandReq := &csi.ControllerExpandVolumeRequest{
+		VolumeId:      testVolumeID,
+		CapacityRange: &csi.CapacityRange{RequiredBytes: common.GbToBytes(200)},
+	}
+
+	setupEnv := func(t *testing.T) (*GCEDriver, kubernetes.Interface, *sizeAwareConversionCloudProvider, func()) {
+		t.Helper()
+		oldGetKubeClient := k8sclient.GetClient
+		pvc := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-pvc", Namespace: "default"},
+			Spec:       corev1.PersistentVolumeClaimSpec{VolumeAttributesClassName: &className},
+		}
+		pv := &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: corev1.PersistentVolumeSpec{
+				ClaimRef: &corev1.ObjectReference{Name: pvc.Name, Namespace: pvc.Namespace},
+			},
+		}
+		kubeClient := newConversionKubeClient(pv, pvc, vac)
+		k8sclient.GetClient = func() (kubernetes.Interface, error) { return kubeClient, nil }
+
+		disk := &compute.Disk{Name: name, Zone: zone, SelfLink: testVolumeID, Type: "pd-balanced", SizeGb: 50}
+		baseFCP, err := gce.CreateFakeCloudProvider(project, zone, []*gce.CloudDisk{gce.CloudDiskFromV1(disk)})
+		if err != nil {
+			t.Fatalf("CreateFakeCloudProvider failed: %v", err)
+		}
+		cp := &sizeAwareConversionCloudProvider{FakeCloudProvider: baseFCP}
+		driver := initGCEDriverWithCloudProvider(t, cp, &GCEControllerServerArgs{EnableDiskTypeConversion: true})
+		driver.cs.conversionPollBackoffOverride = wait.Backoff{Duration: time.Millisecond, Factor: 1.0, Steps: 1000}
+
+		cleanup := func() {
+			driver.cs.WaitForConversionWorkers()
+			k8sclient.GetClient = oldGetKubeClient
+		}
+		return driver, kubeClient, cp, cleanup
+	}
+
+	waitForConversionDone := func(t *testing.T, kubeClient kubernetes.Interface) {
+		t.Helper()
+		err := wait.PollUntilContextTimeout(context.Background(), 5*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
+			pv, getErr := kubeClient.CoreV1().PersistentVolumes().Get(ctx, name, metav1.GetOptions{})
+			if getErr != nil {
+				return false, nil
+			}
+			return pv.Annotations[constants.DiskTypeConversionOperationKey] == "" &&
+				pv.Annotations[constants.DiskTypeConvertedToKey] == "hyperdisk-balanced", nil
+		})
+		if err != nil {
+			t.Fatalf("conversion did not finish: %v", err)
+		}
+	}
+
+	t.Run("OrderA_ExpandFirst_ThenModify_Converges", func(t *testing.T) {
+		driver, kubeClient, _, cleanup := setupEnv(t)
+		defer cleanup()
+
+		// 1. ExpandVolume (50Gi -> 200Gi) runs first.
+		if _, err := driver.cs.ControllerExpandVolume(context.Background(), expandReq); err != nil {
+			t.Fatalf("ExpandVolume failed: %v", err)
+		}
+
+		// 2. ModifyVolume arrives second on the 200Gi disk -> conversion starts (Unavailable while in progress).
+		_, err := driver.cs.ControllerModifyVolume(context.Background(), modifyReq)
+		if got := status.Code(err); got != codes.Unavailable {
+			t.Fatalf("ModifyVolume after expand: got %v (%v), want Unavailable (conversion started)", got, err)
+		}
+
+		waitForConversionDone(t, kubeClient)
+
+		// 3. Subsequent ModifyVolume retry succeeds with OK.
+		if _, err := driver.cs.ControllerModifyVolume(context.Background(), modifyReq); err != nil {
+			t.Fatalf("final ModifyVolume retry in Order A failed: %v", err)
+		}
+	})
+
+	t.Run("OrderB_ModifyFirst_ThenExpand_ThenModifyRetry_Converges", func(t *testing.T) {
+		driver, kubeClient, cp, cleanup := setupEnv(t)
+		defer cleanup()
+
+		// 1. ModifyVolume arrives FIRST while disk is still 50Gi -> GCE rejects 50k IOPS on 50Gi.
+		_, err := driver.cs.ControllerModifyVolume(context.Background(), modifyReq)
+		if got := status.Code(err); got != codes.InvalidArgument {
+			t.Fatalf("initial ModifyVolume on 50Gi disk: got %v (%v), want InvalidArgument", got, err)
+		}
+		if cp.convertCalls != 1 {
+			t.Fatalf("convertCalls = %d, want 1", cp.convertCalls)
+		}
+
+		// Verify infeasible intent is scoped to sizeGb=50.
+		pv, err := kubeClient.CoreV1().PersistentVolumes().Get(context.Background(), name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("failed to get PV: %v", err)
+		}
+		if got := pv.Annotations[constants.DiskTypeConversionInfeasibleIntentKey]; got != "type=hyperdisk-balanced,sizeGb=50,iops=50000" {
+			t.Fatalf("infeasible intent = %q, want type=hyperdisk-balanced,sizeGb=50,iops=50000", got)
+		}
+
+		// A retry while STILL 50Gi is answered from cache without calling GCE again.
+		_, err = driver.cs.ControllerModifyVolume(context.Background(), modifyReq)
+		if got := status.Code(err); got != codes.InvalidArgument {
+			t.Fatalf("cached ModifyVolume retry on 50Gi disk: got %v (%v), want InvalidArgument", got, err)
+		}
+		if cp.convertCalls != 1 {
+			t.Fatalf("convertCalls after cached retry = %d, want 1", cp.convertCalls)
+		}
+
+		// 2. ExpandVolume (50Gi -> 200Gi) arrives SECOND and succeeds.
+		if _, err := driver.cs.ControllerExpandVolume(context.Background(), expandReq); err != nil {
+			t.Fatalf("ExpandVolume after rejected ModifyVolume failed: %v", err)
+		}
+
+		// 3. external-resizer retries ModifyVolume now that disk is 200Gi (where 50k IOPS IS valid).
+		// The 50Gi infeasible intent is invalidated, GCE is called, and conversion starts.
+		_, retryErr := driver.cs.ControllerModifyVolume(context.Background(), modifyReq)
+		if got := status.Code(retryErr); got != codes.Unavailable {
+			t.Fatalf("ModifyVolume retry on resized 200Gi disk: got %v (%v), want Unavailable (conversion started)", got, retryErr)
+		}
+		if cp.convertCalls != 2 {
+			t.Fatalf("convertCalls after resize = %d, want 2", cp.convertCalls)
+		}
+
+		waitForConversionDone(t, kubeClient)
+		driver.cs.WaitForConversionWorkers()
+
+		// Verify stale infeasible annotations were cleared.
+		pv, err = kubeClient.CoreV1().PersistentVolumes().Get(context.Background(), name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("failed to get PV after conversion: %v", err)
+		}
+		for _, key := range []string{
+			constants.DiskTypeConversionInfeasibleKey,
+			constants.DiskTypeConversionInfeasibleIntentKey,
+		} {
+			if got, exists := pv.Annotations[key]; exists {
+				t.Errorf("annotation %s = %q left behind after conversion completed", key, got)
+			}
+		}
+
+		// 4. Final ModifyVolume retry succeeds with OK.
+		if _, err := driver.cs.ControllerModifyVolume(context.Background(), modifyReq); err != nil {
+			t.Fatalf("final ModifyVolume retry in Order B failed: %v", err)
+		}
+	})
+}
+
+// TestSimultaneousResizeAndConversion_OnlineExpandAllowedWhileConversionPending
+// verifies that on an attached (online) volume, patching storage + conversion
+// VAC together lets online expansion succeed in either RPC order, while still
+// blocking expansion if an accepted conversion request (with request-id) is
+// awaiting recovery.
+func TestSimultaneousResizeAndConversion_OnlineExpandAllowedWhileConversionPending(t *testing.T) {
+	className := "vac-hdb-50k"
+	vac := &storagev1beta1.VolumeAttributesClass{
+		ObjectMeta: metav1.ObjectMeta{Name: className},
+		DriverName: driver,
+		Parameters: map[string]string{"type": "hyperdisk-balanced", "iops": "50000"},
+	}
+	modifyReq := &csi.ControllerModifyVolumeRequest{
+		VolumeId:          testVolumeID,
+		MutableParameters: map[string]string{"type": "hyperdisk-balanced", "iops": "50000"},
+	}
+	expandReq := &csi.ControllerExpandVolumeRequest{
+		VolumeId:      testVolumeID,
+		CapacityRange: &csi.CapacityRange{RequiredBytes: common.GbToBytes(200)},
+	}
+
+	setupAttachedEnv := func(t *testing.T, extraPVAnnotations map[string]string) (*GCEDriver, kubernetes.Interface, *compute.Disk, func()) {
+		t.Helper()
+		oldGetKubeClient := k8sclient.GetClient
+		pvc := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-pvc", Namespace: "default"},
+			Spec:       corev1.PersistentVolumeClaimSpec{VolumeAttributesClassName: &className},
+		}
+		pv := &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: extraPVAnnotations},
+			Spec: corev1.PersistentVolumeSpec{
+				ClaimRef: &corev1.ObjectReference{Name: pvc.Name, Namespace: pvc.Namespace},
+			},
+		}
+		kubeClient := newConversionKubeClient(pv, pvc, vac)
+		k8sclient.GetClient = func() (kubernetes.Interface, error) { return kubeClient, nil }
+
+		attachedDisk := &compute.Disk{
+			Name:     name,
+			Zone:     zone,
+			SelfLink: testVolumeID,
+			Type:     "pd-balanced",
+			SizeGb:   50,
+			Users:    []string{fmt.Sprintf("projects/%s/zones/%s/instances/test-node", project, zone)},
+		}
+		baseFCP, err := gce.CreateFakeCloudProvider(project, zone, []*gce.CloudDisk{gce.CloudDiskFromV1(attachedDisk)})
+		if err != nil {
+			t.Fatalf("CreateFakeCloudProvider failed: %v", err)
+		}
+		cp := &sizeAwareConversionCloudProvider{FakeCloudProvider: baseFCP}
+		driver := initGCEDriverWithCloudProvider(t, cp, &GCEControllerServerArgs{EnableDiskTypeConversion: true})
+		driver.cs.conversionPollBackoffOverride = wait.Backoff{Duration: time.Millisecond, Factor: 1.0, Steps: 1000}
+		cleanup := func() {
+			driver.cs.WaitForConversionWorkers()
+			k8sclient.GetClient = oldGetKubeClient
+		}
+		return driver, kubeClient, attachedDisk, cleanup
+	}
+
+	t.Run("OrderA_ExpandFirst_ThenModify_OnlineResizeSucceeds", func(t *testing.T) {
+		driver, _, _, cleanup := setupAttachedEnv(t, nil)
+		defer cleanup()
+
+		// 1. ExpandVolume arrives first -> online resize succeeds while attached.
+		if _, err := driver.cs.ControllerExpandVolume(context.Background(), expandReq); err != nil {
+			t.Fatalf("online ExpandVolume failed in Order A: %v", err)
+		}
+
+		// 2. ModifyVolume arrives second -> queues conversion as Pending for future detach.
+		_, err := driver.cs.ControllerModifyVolume(context.Background(), modifyReq)
+		if got := status.Code(err); got != codes.FailedPrecondition {
+			t.Fatalf("ModifyVolume on attached disk: got %v (%v), want FailedPrecondition", got, err)
+		}
+	})
+
+	t.Run("OrderB_ModifyFirst_ThenExpand_ThenDetach_Converges", func(t *testing.T) {
+		driver, kubeClient, attachedDisk, cleanup := setupAttachedEnv(t, nil)
+		defer cleanup()
+
+		// 1. ModifyVolume arrives first -> writes Pending annotation on PV (no GCE op started).
+		_, err := driver.cs.ControllerModifyVolume(context.Background(), modifyReq)
+		if got := status.Code(err); got != codes.FailedPrecondition {
+			t.Fatalf("ModifyVolume on attached disk: got %v (%v), want FailedPrecondition", got, err)
+		}
+
+		// 2. ExpandVolume arrives second -> online resize succeeds to 200Gi while keeping Pending intact.
+		resp, expandErr := driver.cs.ControllerExpandVolume(context.Background(), expandReq)
+		if expandErr != nil {
+			t.Fatalf("online ExpandVolume while Pending failed: %v", expandErr)
+		}
+		if got, want := resp.GetCapacityBytes(), common.GbToBytes(200); got != want {
+			t.Fatalf("expanded capacity = %d, want %d", got, want)
+		}
+
+		pv, err := kubeClient.CoreV1().PersistentVolumes().Get(context.Background(), name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("failed to get PV after online expand: %v", err)
+		}
+		if got := pv.Annotations[constants.DiskTypeConversionOperationKey]; got != constants.ConversionStatePending {
+			t.Fatalf("conversion operation after online expand = %q, want %q", got, constants.ConversionStatePending)
+		}
+
+		// 3. Workload detaches later -> queued conversion runs on the already-resized 200Gi disk and succeeds!
+		_, volKey, err := common.VolumeIDToKey(testVolumeID)
+		if err != nil {
+			t.Fatalf("VolumeIDToKey failed: %v", err)
+		}
+		attachedDisk.Users = nil
+
+		driver.cs.runQueuedConversion(context.Background(), project, volKey, name)
+		driver.cs.WaitForConversionWorkers()
+
+		pv, err = kubeClient.CoreV1().PersistentVolumes().Get(context.Background(), name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("failed to get PV after queued conversion: %v", err)
+		}
+		if got := pv.Annotations[constants.DiskTypeConvertedToKey]; got != "hyperdisk-balanced" {
+			t.Fatalf("converted-to = %q, want hyperdisk-balanced", got)
+		}
+		if got := pv.Annotations[constants.DiskTypeConversionOperationKey]; got != "" {
+			t.Fatalf("conversion operation = %q, want empty after completion", got)
+		}
+
+		// 4. Final ModifyVolume retry succeeds with OK.
+		if _, err := driver.cs.ControllerModifyVolume(context.Background(), modifyReq); err != nil {
+			t.Fatalf("final ModifyVolume retry after detach conversion failed: %v", err)
+		}
+	})
+
+	t.Run("PendingWithRequestID_StillBlocksOnlineExpand", func(t *testing.T) {
+		driver, _, _, cleanup := setupAttachedEnv(t, map[string]string{
+			constants.DiskTypeConversionOperationKey: constants.ConversionStatePending,
+			constants.DiskTypeConversionRequestIDKey: "req-in-flight",
+			constants.DiskTypeConversionTargetKey:    "hyperdisk-balanced",
+		})
+		defer cleanup()
+
+		// Pending + request-id means GCE may have already accepted a conversion request,
+		// so expand must stay blocked until recovery settles it.
+		_, err := driver.cs.ControllerExpandVolume(context.Background(), expandReq)
+		if got := status.Code(err); got != codes.Unavailable {
+			t.Fatalf("ExpandVolume with Pending+requestID: got %v (%v), want Unavailable", got, err)
+		}
+	})
 }
