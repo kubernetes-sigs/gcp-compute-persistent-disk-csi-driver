@@ -376,6 +376,121 @@ func TestNodeGetVolumeLimits(t *testing.T) {
 			expVolumeLimit: 31,
 		},
 		{
+			name:           "c4n-standard-2",
+			machineType:    "c4n-standard-2",
+			expVolumeLimit: 7,
+		},
+		{
+			name:           "c4n-standard-4",
+			machineType:    "c4n-standard-4",
+			expVolumeLimit: 15,
+		},
+		{
+			name:           "c4n-standard-8",
+			machineType:    "c4n-standard-8",
+			expVolumeLimit: 31,
+		},
+		{
+			name:           "c4n-standard-16",
+			machineType:    "c4n-standard-16",
+			expVolumeLimit: 31,
+		},
+		{
+			name:           "c4n-standard-32",
+			machineType:    "c4n-standard-32",
+			expVolumeLimit: 63,
+		},
+		{
+			name:           "c4n-standard-48",
+			machineType:    "c4n-standard-48",
+			expVolumeLimit: 63,
+		},
+		{
+			name:           "c4n-standard-64",
+			machineType:    "c4n-standard-64",
+			expVolumeLimit: 127,
+		},
+		{
+			name:           "c4n-standard-192",
+			machineType:    "c4n-standard-192",
+			expVolumeLimit: 127,
+		},
+		{
+			name:           "c4n-standard-192-metal",
+			machineType:    "c4n-standard-192-metal",
+			expVolumeLimit: c4nMetalHyperdiskLimit,
+		},
+		{
+			name:           "e4-micro",
+			machineType:    "e4-micro",
+			expVolumeLimit: e4SharedCoreLimit,
+		},
+		{
+			name:           "e4-small",
+			machineType:    "e4-small",
+			expVolumeLimit: e4SharedCoreLimit,
+		},
+		{
+			name:           "e4-medium",
+			machineType:    "e4-medium",
+			expVolumeLimit: e4SharedCoreLimit,
+		},
+		{
+			name:           "e4-custom-micro-1024",
+			machineType:    "e4-custom-micro-1024",
+			expVolumeLimit: e4CustomSharedCoreLimit,
+		},
+		{
+			name:           "e4-custom-small-2048",
+			machineType:    "e4-custom-small-2048",
+			expVolumeLimit: e4CustomSharedCoreLimit,
+		},
+		{
+			name:           "e4-custom-medium-4096",
+			machineType:    "e4-custom-medium-4096",
+			expVolumeLimit: e4CustomSharedCoreLimit,
+		},
+		{
+			name:           "e4-custom-1-2048",
+			machineType:    "e4-custom-1-2048",
+			expVolumeLimit: 3,
+		},
+		{
+			name:           "e4-standard-2",
+			machineType:    "e4-standard-2",
+			expVolumeLimit: 7,
+		},
+		{
+			name:           "e4-standard-4",
+			machineType:    "e4-standard-4",
+			expVolumeLimit: 7,
+		},
+		{
+			name:           "e4-custom-6-12288",
+			machineType:    "e4-custom-6-12288",
+			expVolumeLimit: 7,
+		},
+		{
+			name:           "e4-standard-8",
+			machineType:    "e4-standard-8",
+			expVolumeLimit: 15,
+		},
+		{
+			name:           "e4-standard-16",
+			machineType:    "e4-standard-16",
+			expVolumeLimit: 15,
+		},
+		{
+			name:           "e4-standard-32",
+			machineType:    "e4-standard-32",
+			expVolumeLimit: 31,
+		},
+		{
+			name:           "e4-standard-64",
+			machineType:    "e4-standard-64",
+			expVolumeLimit: 31,
+		},
+		{
 			name:           "invalid gen4 machine type",
 			machineType:    "n4-highcpu-4xyz",
 			expVolumeLimit: volumeLimitBig,

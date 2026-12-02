@@ -126,13 +126,16 @@ const (
 	// doc https://cloud.google.com/compute/docs/memory-optimized-machines#x4_disks
 	x4HyperdiskLimit int64 = 39
 	// doc https://cloud.google.com/compute/docs/accelerator-optimized-machines#a4-disks
-	a4HyperdiskLimit       int64 = 127
-	a4xMetalHyperdiskLimit int64 = 31
-	c3MetalHyperdiskLimit  int64 = 15
-	defaultLinuxFsType           = "ext4"
-	defaultWindowsFsType         = "ntfs"
-	fsTypeExt3                   = "ext3"
-	fsTypeBtrfs                  = "btrfs"
+	a4HyperdiskLimit        int64 = 127
+	a4xMetalHyperdiskLimit  int64 = 31
+	c3MetalHyperdiskLimit   int64 = 15
+	c4nMetalHyperdiskLimit  int64 = 31
+	e4SharedCoreLimit       int64 = 7
+	e4CustomSharedCoreLimit int64 = 3
+	defaultLinuxFsType            = "ext4"
+	defaultWindowsFsType          = "ntfs"
+	fsTypeExt3                    = "ext3"
+	fsTypeBtrfs                   = "btrfs"
 
 	readAheadKBMountFlagRegexPattern        = "^read_ahead_kb=(.+)$"
 	btrfsReclaimDataRegexPattern            = "^btrfs-allocation-data-bg_reclaim_threshold=(\\d{1,2})$"     // 0-99 are valid, incl. 00
@@ -948,8 +951,20 @@ func (ns *GCENodeServer) getVolumeLimits(ctx context.Context, node *corev1.Node)
 		}
 	}
 
+	if strings.HasPrefix(machineType, "c4n-") && strings.HasSuffix(machineType, "-metal") {
+		return c4nMetalHyperdiskLimit, nil
+	}
+	switch {
+	case machineType == "e4-micro", machineType == "e4-small", machineType == "e4-medium":
+		return e4SharedCoreLimit, nil
+	case strings.HasPrefix(machineType, "e4-custom-micro-"),
+		strings.HasPrefix(machineType, "e4-custom-small-"),
+		strings.HasPrefix(machineType, "e4-custom-medium-"):
+		return e4CustomSharedCoreLimit, nil
+	}
+
 	// Process gen4 machine attach limits which include vCPUs in the machine type
-	gen4MachineTypesPrefix := []string{"c4a-", "c4-", "n4-", "c4d-", "n4d-", "n4a-"}
+	gen4MachineTypesPrefix := []string{"c4a-", "c4-", "c4n-", "n4-", "c4d-", "n4d-", "n4a-", "e4-"}
 	for _, gen4Prefix := range gen4MachineTypesPrefix {
 		if strings.HasPrefix(machineType, gen4Prefix) {
 			machineTypeSlice := strings.Split(machineType, "-")
