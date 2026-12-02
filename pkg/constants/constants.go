@@ -195,3 +195,20 @@ var A4XMachineHyperdiskAttachLimitMap = []MachineHyperdiskLimit{
 	{Max: 1, Value: 63},
 	{Max: 2, Value: 127},
 }
+
+// C4N Machine Types - Hyperdisk Balanced Limits
+var C4NMachineHyperdiskAttachLimitMap = []MachineHyperdiskLimit{
+	{Max: 3, Value: 7},
+	{Max: 7, Value: 15},
+	{Max: 31, Value: 31},
+	{Max: 63, Value: 63},
+	{Max: 192, Value: 127},
+}
+
+// E4 Machine Types - Hyperdisk Balanced Limits
+var E4MachineHyperdiskAttachLimitMap = []MachineHyperdiskLimit{
+	{Max: 1, Value: 3},
+	{Max: 7, Value: 7},
+	{Max: 31, Value: 15},
+	{Max: 32, Value: 31},
+}
