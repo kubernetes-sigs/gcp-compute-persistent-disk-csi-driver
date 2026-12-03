@@ -481,6 +481,10 @@ func GetHyperdiskAttachLimit(machineTypePrefix string, vCPUs int64) int64 {
 		limitMap = constants.N4AMachineHyperdiskAttachLimitMap
 	case "c4a":
 		limitMap = constants.C4AMachineHyperdiskAttachLimitMap
+	case "c4n":
+		limitMap = constants.C4NMachineHyperdiskAttachLimitMap
+	case "e4":
+		limitMap = constants.E4MachineHyperdiskAttachLimitMap
 	case "a4x":
 		limitMap = constants.A4XMachineHyperdiskAttachLimitMap
 	default:
