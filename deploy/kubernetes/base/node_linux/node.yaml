@@ -51,6 +51,8 @@ spec:
             timeoutSeconds: 2
             failureThreshold: 3
           env:
+            - name: GOMAXPROCS
+              value: "2"
             - name: KUBE_NODE_NAME
               valueFrom:
                 fieldRef:
@@ -73,6 +75,8 @@ spec:
           securityContext:
             privileged: true
           env:
+            - name: GOMAXPROCS
+              value: "2"
             - name: KUBE_NODE_NAME
               valueFrom:
                 fieldRef:
