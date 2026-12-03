@@ -595,7 +595,8 @@ func (gceCS *GCEControllerServer) createMultiZoneDisk(ctx context.Context, req *
 	}
 
 	if len(createdDisks) == 0 {
-		return nil, status.Errorf(codes.Internal, "could not create any disks for request: %v", req)
+		// Do not put the whole request in the error, it may contain secrets.
+		return nil, status.Errorf(codes.Internal, "could not create any disks for volume %q in zones %v", req.GetName(), zones)
 	}
 
 	// Use the first response as a template
@@ -3571,9 +3572,10 @@ func (gceCS *GCEControllerServer) ValidateVolumeCapabilities(ctx context.Context
 		return generateFailedValidationMessage("Parameters %v do not match given disk %s: %v", req.GetParameters(), disk.GetName(), err.Error()), nil
 	}
 
-	// Ignore secrets
+	// The driver does not use secrets. Report only how many were passed: the
+	// message is returned to the caller and logged.
 	if len(req.GetSecrets()) != 0 {
-		return generateFailedValidationMessage("Secrets expected to be empty but got %v", req.GetSecrets()), nil
+		return generateFailedValidationMessage("Secrets expected to be empty but got %d secret(s)", len(req.GetSecrets())), nil
 	}
 
 	// All valid, return success
