@@ -180,7 +180,7 @@ func (cloud *CloudProvider) listDisksInternal(ctx context.Context, fields []goog
 	disks := []*computev1.Disk{}
 
 	klog.Infof("Getting regional disks for project: %s", cloud.project)
-	rDisks, err := listRegionalDisksForProject(cloud.service, cloud.project, region, fields, filter)
+	rDisks, err := listRegionalDisksForProject(ctx, cloud.service, cloud.project, region, fields, filter)
 	if err != nil {
 		return nil, "", err
 	}
@@ -188,7 +188,7 @@ func (cloud *CloudProvider) listDisksInternal(ctx context.Context, fields []goog
 	// listing out regional disks in the region for each tenant project
 	for p, s := range cloud.tenantServiceMap {
 		klog.Infof("Getting regional disks for tenant project: %s", p)
-		rDisks, err := listRegionalDisksForProject(s, p, region, fields, filter)
+		rDisks, err := listRegionalDisksForProject(ctx, s, p, region, fields, filter)
 		if err != nil {
 			return nil, "", err
 		}
@@ -196,7 +196,7 @@ func (cloud *CloudProvider) listDisksInternal(ctx context.Context, fields []goog
 	}
 
 	klog.Infof("Getting zonal disks for project: %s", cloud.project)
-	zDisks, err := listZonalDisksForProject(cloud.service, cloud.project, zones, fields, filter)
+	zDisks, err := listZonalDisksForProject(ctx, cloud.service, cloud.project, zones, fields, filter)
 	if err != nil {
 		return nil, "", err
 	}
@@ -204,7 +204,7 @@ func (cloud *CloudProvider) listDisksInternal(ctx context.Context, fields []goog
 	// listing out zonal disks in all zones of the region for each tenant project
 	for p, s := range cloud.tenantServiceMap {
 		klog.Infof("Getting zonal disks for tenant project: %s", p)
-		zDisks, err := listZonalDisksForProject(s, p, zones, fields, filter)
+		zDisks, err := listZonalDisksForProject(ctx, s, p, zones, fields, filter)
 		if err != nil {
 			return nil, "", err
 		}
@@ -214,9 +214,9 @@ func (cloud *CloudProvider) listDisksInternal(ctx context.Context, fields []goog
 	return disks, "", nil
 }
 
-func listRegionalDisksForProject(service *computev1.Service, project string, region string, fields []googleapi.Field, filter string) ([]*computev1.Disk, error) {
+func listRegionalDisksForProject(ctx context.Context, service *computev1.Service, project string, region string, fields []googleapi.Field, filter string) ([]*computev1.Disk, error) {
 	items := []*computev1.Disk{}
-	rlCall := service.RegionDisks.List(project, region)
+	rlCall := service.RegionDisks.List(project, region).Context(ctx)
 	rlCall.Fields(fields...)
 	rlCall.Filter(filter)
 	nextPageToken := "pageToken"
@@ -232,10 +232,10 @@ func listRegionalDisksForProject(service *computev1.Service, project string, reg
 	return items, nil
 }
 
-func listZonalDisksForProject(service *computev1.Service, project string, zones []string, fields []googleapi.Field, filter string) ([]*computev1.Disk, error) {
+func listZonalDisksForProject(ctx context.Context, service *computev1.Service, project string, zones []string, fields []googleapi.Field, filter string) ([]*computev1.Disk, error) {
 	items := []*computev1.Disk{}
 	for _, zone := range zones {
-		lCall := service.Disks.List(project, zone)
+		lCall := service.Disks.List(project, zone).Context(ctx)
 		lCall.Fields(fields...)
 		lCall.Filter(filter)
 		nextPageToken := "pageToken"
@@ -265,14 +265,14 @@ func (cloud *CloudProvider) ListInstances(ctx context.Context, fields []googleap
 		return nil, "", err
 	}
 	items := []*computev1.Instance{}
-	instances, err := cloud.listInstancesForProject(cloud.service, cloud.project, zones, fields)
+	instances, err := cloud.listInstancesForProject(ctx, cloud.service, cloud.project, zones, fields)
 	if err != nil {
 		return nil, "", err
 	}
 	items = append(items, instances...)
 
 	for p, s := range cloud.tenantServiceMap {
-		instances, err := cloud.listInstancesForProject(s, p, zones, fields)
+		instances, err := cloud.listInstancesForProject(ctx, s, p, zones, fields)
 		if err != nil {
 			return nil, "", err
 		}
@@ -282,11 +282,11 @@ func (cloud *CloudProvider) ListInstances(ctx context.Context, fields []googleap
 	return items, "", nil
 }
 
-func (cloud *CloudProvider) listInstancesForProject(service *computev1.Service, project string, zones []string, fields []googleapi.Field) ([]*computev1.Instance, error) {
+func (cloud *CloudProvider) listInstancesForProject(ctx context.Context, service *computev1.Service, project string, zones []string, fields []googleapi.Field) ([]*computev1.Instance, error) {
 	items := []*computev1.Instance{}
 
 	for _, zone := range zones {
-		lCall := service.Instances.List(project, zone)
+		lCall := service.Instances.List(project, zone).Context(ctx)
 		for _, filter := range cloud.listInstancesConfig.Filters {
 			lCall = lCall.Filter(filter)
 		}
@@ -372,20 +372,31 @@ func repairUnderspecifiedVolumeKeyWithProvider(ctx context.Context, cloud GCECom
 
 func (cloud *CloudProvider) ListZones(ctx context.Context, region string) ([]string, error) {
 	klog.V(5).Infof("Listing zones in region: %v", region)
-	if len(cloud.zonesCache[region]) > 0 {
-		return cloud.zonesCache[region], nil
+	cloud.zonesCacheMu.RLock()
+	if cached := cloud.zonesCache[region]; len(cached) > 0 {
+		out := append([]string(nil), cached...)
+		cloud.zonesCacheMu.RUnlock()
+		return out, nil
 	}
+	cloud.zonesCacheMu.RUnlock()
+
 	zones := []string{}
-	zoneList, err := cloud.service.Zones.List(cloud.project).Filter(fmt.Sprintf("region eq .*%s$", region)).Do()
+	zoneList, err := cloud.service.Zones.List(cloud.project).Filter(fmt.Sprintf("region eq .*%s$", region)).Context(ctx).Do()
 	if err != nil {
 		return nil, fmt.Errorf("failed to list zones in region %s: %w", region, err)
 	}
 	for _, zone := range zoneList.Items {
 		zones = append(zones, zone.Name)
 	}
-	cloud.zonesCache[region] = zones
+	if len(zones) > 0 {
+		cloud.zonesCacheMu.Lock()
+		if cloud.zonesCache == nil {
+			cloud.zonesCache = make(map[string][]string)
+		}
+		cloud.zonesCache[region] = append([]string(nil), zones...)
+		cloud.zonesCacheMu.Unlock()
+	}
 	return zones, nil
-
 }
 
 func (cloud *CloudProvider) ListSnapshots(ctx context.Context, filter string) ([]*computev1.Snapshot, string, error) {
@@ -615,7 +626,7 @@ func (cloud *CloudProvider) constructDiskToCreate(
 	}
 	diskToCreate.EnableConfidentialCompute = params.EnableConfidentialCompute
 
-	resourceTags, err := getResourceManagerTags(ctx, cloud.credsJSON, cloud.tokenSource, params.ResourceTags, cloud.universeDomain)
+	resourceTags, err := getResourceManagerTags(ctx, cloud.httpClient, cloud.credsJSON, cloud.tokenSource, params.ResourceTags, cloud.universeDomain)
 	if err != nil {
 		return nil, err
 	}
@@ -1834,12 +1845,12 @@ func (cloud *CloudProvider) waitForSnapshotCreation(ctx context.Context, project
 
 // getResourceManagerTags returns the map of tag keys and values. The tag keys are in the form `tagKeys/{tag_key_id}`
 // and the tag values are in the format `tagValues/456`.
-func getResourceManagerTags(ctx context.Context, credsJSON []byte, tokenSource oauth2.TokenSource, tagsMap map[string]string, universeDomain string) (map[string]string, error) {
+func getResourceManagerTags(ctx context.Context, httpClient *http.Client, credsJSON []byte, tokenSource oauth2.TokenSource, tagsMap map[string]string, universeDomain string) (map[string]string, error) {
 	if len(tagsMap) <= 0 {
 		return nil, nil
 	}
 
-	tagValuesClient, err := createTagValuesClient(ctx, credsJSON, tokenSource, universeDomain)
+	tagValuesClient, err := createTagValuesClient(ctx, httpClient, credsJSON, tokenSource, universeDomain)
 	if err != nil {
 		return nil, err
 	}
@@ -1928,7 +1939,7 @@ func (cloud *CloudProvider) attachTagsToResource(
 		return nil
 	}
 
-	tagBindingsClient, err := createTagBindingsClient(ctx, cloud.credsJSON, cloud.tokenSource, location, cloud.universeDomain)
+	tagBindingsClient, err := createTagBindingsClient(ctx, cloud.httpClient, cloud.credsJSON, cloud.tokenSource, location, cloud.universeDomain)
 	if err != nil || tagBindingsClient == nil {
 		return fmt.Errorf("failed to create tag binding client for adding tags to %d compute %s: %w", resourceID, resourceType, err)
 	}

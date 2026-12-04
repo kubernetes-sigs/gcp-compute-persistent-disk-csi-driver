@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 
@@ -194,4 +195,77 @@ func TestServerGetPluginInfoMetric(t *testing.T) {
 	if strings.HasPrefix(gotMetric, wantMetric) {
 		t.Fatalf("Metric mismatch: \ngot: %v\nwant: %v", gotMetric, wantMetric)
 	}
+}
+
+func TestNonBlockingGRPCServerEarlyStop(t *testing.T) {
+	t.Run("stop before start does not hang", func(t *testing.T) {
+		socketFile := createSocketFile(t)
+
+		srv := NewNonBlockingGRPCServer(false, nil)
+		srv.Stop()
+		srv.Start("unix:"+socketFile, nil, nil, nil)
+
+		done := make(chan struct{})
+		go func() {
+			srv.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Wait() timed out after early Stop() before Start()")
+		}
+	})
+
+	t.Run("immediate stop after start does not race or hang", func(t *testing.T) {
+		for i := 0; i < 10; i++ {
+			socketFile := createSocketFile(t)
+
+			srv := NewNonBlockingGRPCServer(false, nil)
+			srv.Start("unix:"+socketFile, nil, nil, nil)
+			if i%2 == 0 {
+				srv.Stop()
+			} else {
+				srv.ForceStop()
+			}
+
+			done := make(chan struct{})
+			go func() {
+				srv.Wait()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("iteration %d: Wait() timed out after immediate Stop()", i)
+			}
+		}
+	})
+
+	t.Run("Wait returns after Stop on running server", func(t *testing.T) {
+		socketFile := createSocketFile(t)
+
+		srv := NewNonBlockingGRPCServer(false, nil)
+		srv.Start("unix:"+socketFile, nil, nil, nil)
+
+		ns := srv.(*nonBlockingGRPCServer)
+		ns.mu.Lock()
+		ready := ns.server != nil
+		ns.mu.Unlock()
+		if !ready {
+			t.Fatal("gRPC server was not initialized synchronously by Start()")
+		}
+		srv.Stop()
+
+		done := make(chan struct{})
+		go func() {
+			srv.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("NonBlockingGRPCServer.Wait() did not return after Stop()")
+		}
+	})
 }

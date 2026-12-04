@@ -16,9 +16,14 @@ package gcecloudprovider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/GoogleCloudPlatform/k8s-cloud-provider/pkg/cloud/meta"
@@ -26,6 +31,7 @@ import (
 	"google.golang.org/api/compute/v1"
 	computev1 "google.golang.org/api/compute/v1"
 	"google.golang.org/api/googleapi"
+	"google.golang.org/api/option"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/common"
@@ -768,5 +774,72 @@ func TestGCEErrorReasonPrefersErrorInfo(t *testing.T) {
 	}
 	if got := GCEErrorReason(errors.New("not an API error")); got != "" {
 		t.Errorf("GCEErrorReason = %q; want empty for a non-API error", got)
+	}
+}
+
+func TestListZonesCacheConcurrencyAndIsolation(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_ = json.NewEncoder(w).Encode(&computev1.ZoneList{
+			Items: []*computev1.Zone{{Name: "us-central1-a"}, {Name: "us-central1-b"}},
+		})
+	}))
+	defer srv.Close()
+
+	svc, err := computev1.NewService(context.Background(), option.WithEndpoint(srv.URL), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	cp := &CloudProvider{service: svc, project: "p1"}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			zones, err := cp.ListZones(context.Background(), "us-central1")
+			if err != nil || len(zones) != 2 {
+				t.Errorf("ListZones = %v, %v; want 2 zones", zones, err)
+				return
+			}
+			zones[0] = "mutated"
+		}()
+	}
+	wg.Wait()
+
+	cached, err := cp.ListZones(context.Background(), "us-central1")
+	if err != nil || cached[0] != "us-central1-a" {
+		t.Fatalf("cached ListZones = %v, %v; want unmodified us-central1-a", cached, err)
+	}
+	before := hits.Load()
+	if _, err := cp.ListZones(context.Background(), "us-central1"); err != nil || hits.Load() != before {
+		t.Fatalf("expected cache hit; hits=%d before=%d err=%v", hits.Load(), before, err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := cp.ListZones(ctx, "us-east1"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled ListZones err = %v; want context.Canceled", err)
+	}
+}
+
+func TestListDisksPropagatesContext(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(&computev1.DiskList{})
+	}))
+	defer srv.Close()
+
+	svc, err := computev1.NewService(context.Background(), option.WithEndpoint(srv.URL), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := listRegionalDisksForProject(ctx, svc, "p1", "us-central1", nil, ""); !errors.Is(err, context.Canceled) {
+		t.Fatalf("listRegionalDisksForProject err = %v; want context.Canceled", err)
+	}
+	if _, err := listZonalDisksForProject(ctx, svc, "p1", []string{"us-central1-a"}, nil, ""); !errors.Is(err, context.Canceled) {
+		t.Fatalf("listZonalDisksForProject err = %v; want context.Canceled", err)
 	}
 }

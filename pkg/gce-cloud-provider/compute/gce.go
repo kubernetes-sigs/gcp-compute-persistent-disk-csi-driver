@@ -24,6 +24,7 @@ import (
 	"os"
 	"regexp"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -128,13 +129,15 @@ type CloudProvider struct {
 	service        *compute.Service
 	betaService    *computebeta.Service
 	alphaService   *computealpha.Service
+	httpClient     *http.Client
 	credsJSON      []byte
 	tokenSource    oauth2.TokenSource
 	universeDomain string
 	project        string
 	zone           string
 
-	zonesCache map[string][]string
+	zonesCacheMu sync.RWMutex
+	zonesCache   map[string][]string
 
 	waitForAttachConfig WaitForAttachConfig
 
@@ -182,6 +185,121 @@ type ConfigGlobal struct {
 	Zone      string `gcfg:"zone"`
 }
 
+// CloudProviderOptions configures a single-project CloudProvider backed by an
+// externally managed *http.Client.
+type CloudProviderOptions struct {
+	VendorVersion       string
+	Project             string
+	Zone                string
+	UniverseDomain      string
+	ComputeEndpoint     *url.URL
+	ComputeEnvironment  Environment
+	WaitForAttachConfig WaitForAttachConfig
+	ListInstancesConfig ListInstancesConfig
+}
+
+// NewCloudProviderFromHTTPClient constructs a single-project CloudProvider
+// without performing an eager blocking token poll.
+func NewCloudProviderFromHTTPClient(ctx context.Context, httpClient *http.Client, opts CloudProviderOptions) (*CloudProvider, error) {
+	if httpClient == nil {
+		return nil, errors.New("httpClient must not be nil")
+	}
+	if opts.Project == "" || opts.Zone == "" {
+		return nil, fmt.Errorf("project and zone must be non-empty, got project=%q zone=%q", opts.Project, opts.Zone)
+	}
+
+	userAgent := fmt.Sprintf("GCE CSI Driver/%s (%s %s)", opts.VendorVersion, runtime.GOOS, runtime.GOARCH)
+	optsFor := func(v GCEAPIVersion) []option.ClientOption {
+		return append([]option.ClientOption{option.WithHTTPClient(httpClient)},
+			computeEndpointOptions(opts.ComputeEndpoint, opts.ComputeEnvironment, v, opts.UniverseDomain)...)
+	}
+
+	svc, err := compute.NewService(ctx, optsFor(GCEAPIVersionV1)...)
+	if err != nil {
+		return nil, err
+	}
+	svc.UserAgent = userAgent
+
+	betasvc, err := computebeta.NewService(ctx, optsFor(GCEAPIVersionBeta)...)
+	if err != nil {
+		return nil, err
+	}
+	betasvc.UserAgent = userAgent
+
+	alphasvc, err := computealpha.NewService(ctx, optsFor(GCEAPIVersionAlpha)...)
+	if err != nil {
+		return nil, err
+	}
+	alphasvc.UserAgent = userAgent
+
+	return &CloudProvider{
+		service:             svc,
+		betaService:         betasvc,
+		alphaService:        alphasvc,
+		httpClient:          httpClient,
+		universeDomain:      opts.UniverseDomain,
+		project:             opts.Project,
+		zone:                opts.Zone,
+		zonesCache:          make(map[string][]string),
+		waitForAttachConfig: opts.WaitForAttachConfig,
+		listInstancesConfig: opts.ListInstancesConfig,
+		tagsRateLimiter:     common.NewLimiter(gcpTagsRequestRateLimit, gcpTagsRequestTokenBucketSize, true),
+		convertRateLimiter:  common.NewLimiter(gceConvertRequestRateLimit, gceConvertRequestTokenBucketSize, true),
+	}, nil
+}
+
+var (
+	metadataOnGCE     = metadata.OnGCEWithContext
+	metadataGet       = metadata.GetWithContext
+	metadataProjectID = metadata.ProjectIDWithContext
+	metadataZone      = metadata.ZoneWithContext
+)
+
+// ReadProjectAndZone resolves host project ID, zone, and universe domain
+// without constructing a Compute client.
+func ReadProjectAndZone(ctx context.Context, configPath string) (projectID, zone, universeDomain string, err error) {
+	configFile, err := readConfig(configPath)
+	if err != nil {
+		return "", "", "", err
+	}
+	projectID, zone, err = getProjectAndZone(ctx, configFile)
+	if err != nil {
+		return "", "", "", err
+	}
+	universeDomain, err = resolveUniverseDomain(ctx, configFile)
+	if err != nil {
+		return "", "", "", err
+	}
+	return projectID, zone, universeDomain, nil
+}
+
+func resolveUniverseDomain(ctx context.Context, configFile *ConfigFile) (string, error) {
+	useAltToken := configFile != nil && configFile.Global.TokenURL != "" && configFile.Global.TokenURL != "nil"
+	if !useAltToken {
+		// Fall through to metadata (or default universe on non-GCE control planes)
+		// when ADC is absent.
+		if creds, err := google.FindDefaultCredentials(ctx, compute.CloudPlatformScope, compute.ComputeScope); err == nil {
+			ud, err := creds.GetUniverseDomain()
+			if err != nil {
+				return "", fmt.Errorf("failed to get universe domain: %w", err)
+			}
+			return strings.TrimSpace(ud), nil
+		}
+	}
+	if !metadataOnGCE(ctx) {
+		return "", ctx.Err()
+	}
+	ud, err := metadataGet(ctx, "universe/universe-domain")
+	if err != nil {
+		var notDefined metadata.NotDefinedError
+		if errors.As(err, &notDefined) {
+			return "", nil
+		}
+		return "", fmt.Errorf("failed to read universe domain from metadata server: %w", err)
+	}
+	return strings.TrimSpace(ud), nil
+}
+
 func CreateCloudProvider(ctx context.Context, vendorVersion string, configPath string, computeEndpoint *url.URL, computeEnvironment Environment, waitForAttachConfig WaitForAttachConfig, listInstancesConfig ListInstancesConfig, multiTenancyEnabled bool, failCloseOnAuthError bool) (*CloudProvider, error) {
 	configFile, err := readConfig(configPath)
 	if err != nil {
@@ -215,7 +333,7 @@ func CreateCloudProvider(ctx context.Context, vendorVersion string, configPath s
 	}
 	klog.Infof("Compute endpoint for Alpha version: %s", alphasvc.BasePath)
 
-	project, zone, err := getProjectAndZone(configFile)
+	project, zone, err := getProjectAndZone(ctx, configFile)
 	if err != nil {
 		return nil, fmt.Errorf("failed getting Project and Zone: %w", err)
 	}
@@ -399,21 +517,28 @@ func createCloudService(ctx context.Context, vendorVersion string, credsJSON []b
 	return service, nil
 }
 
+func computeEndpointOptions(computeEndpoint *url.URL, computeEnvironment Environment, computeVersion GCEAPIVersion, universeDomain string) []option.ClientOption {
+	var opts []option.ClientOption
+	if universeDomain != "" {
+		opts = append(opts, option.WithUniverseDomain(universeDomain))
+	}
+	if computeEndpoint != nil {
+		// Shallow-copy *url.URL so per-version Path assignment never mutates a shared URL.
+		endpointCopy := *computeEndpoint
+		endpointCopy.Path = constructComputeEndpointPath(computeEnvironment, computeVersion)
+		endpointCopy.RawPath = ""
+		opts = append(opts, option.WithEndpoint(endpointCopy.String()))
+	}
+	return opts
+}
+
 func getComputeVersion(ctx context.Context, credsJSON []byte, tokenSource oauth2.TokenSource, computeEndpoint *url.URL, computeEnvironment Environment, computeVersion GCEAPIVersion, timeout time.Duration, universeDomain string) ([]option.ClientOption, error) {
 	computeOpts, err := authOpts(ctx, credsJSON, tokenSource, timeout)
 	if err != nil {
 		return nil, err
 	}
 
-	if universeDomain != "" {
-		computeOpts = append(computeOpts, option.WithUniverseDomain(universeDomain))
-	}
-	if computeEndpoint != nil {
-		computeEnvironmentSuffix := constructComputeEndpointPath(computeEnvironment, computeVersion)
-		computeEndpoint.Path = computeEnvironmentSuffix
-		endpoint := computeEndpoint.String()
-		computeOpts = append(computeOpts, option.WithEndpoint(endpoint))
-	}
+	computeOpts = append(computeOpts, computeEndpointOptions(computeEndpoint, computeEnvironment, computeVersion, universeDomain)...)
 	return computeOpts, nil
 }
 
@@ -425,8 +550,15 @@ func constructComputeEndpointPath(env Environment, version GCEAPIVersion) string
 	return fmt.Sprintf("compute/%s%s/", prefix, version)
 }
 
-func createTagValuesClient(ctx context.Context, credsJSON []byte, tokenSource oauth2.TokenSource, universeDomain string) (*rscmgr.TagValuesClient, error) {
-	opts, err := authOpts(ctx, credsJSON, tokenSource, pollTimeout)
+func authOptsFromClientOrCreds(ctx context.Context, httpClient *http.Client, credsJSON []byte, tokenSource oauth2.TokenSource, timeout time.Duration) ([]option.ClientOption, error) {
+	if httpClient != nil {
+		return []option.ClientOption{option.WithHTTPClient(httpClient)}, nil
+	}
+	return authOpts(ctx, credsJSON, tokenSource, timeout)
+}
+
+func createTagValuesClient(ctx context.Context, httpClient *http.Client, credsJSON []byte, tokenSource oauth2.TokenSource, universeDomain string) (*rscmgr.TagValuesClient, error) {
+	opts, err := authOptsFromClientOrCreds(ctx, httpClient, credsJSON, tokenSource, pollTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -434,8 +566,8 @@ func createTagValuesClient(ctx context.Context, credsJSON []byte, tokenSource oa
 	return rscmgr.NewTagValuesRESTClient(ctx, opts...)
 }
 
-func createTagBindingsClient(ctx context.Context, credsJSON []byte, tokenSource oauth2.TokenSource, location string, universeDomain string) (*rscmgr.TagBindingsClient, error) {
-	opts, err := authOpts(ctx, credsJSON, tokenSource, pollTimeout)
+func createTagBindingsClient(ctx context.Context, httpClient *http.Client, credsJSON []byte, tokenSource oauth2.TokenSource, location string, universeDomain string) (*rscmgr.TagBindingsClient, error) {
+	opts, err := authOptsFromClientOrCreds(ctx, httpClient, credsJSON, tokenSource, pollTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -451,7 +583,43 @@ func createTagBindingsClient(ctx context.Context, credsJSON []byte, tokenSource 
 	return rscmgr.NewTagBindingsRESTClient(ctx, opts...)
 }
 
-func newOauthClient(ctx context.Context, tokenSource oauth2.TokenSource, timeout time.Duration) (*http.Client, error) {
+var defaultBaseTransport = sync.OnceValue(func() *http.Transport {
+	// Shared transport pool with ResponseHeaderTimeout so hung GCE reads fail
+	// fast and release volume locks without leaking sockets across tenants.
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+	}
+})
+
+// NewLazyOAuthHTTPClient wraps tokenSource over the shared base HTTP transport
+// without eagerly fetching a token during construction.
+func NewLazyOAuthHTTPClient(tokenSource oauth2.TokenSource) (*http.Client, error) {
+	if tokenSource == nil {
+		return nil, errors.New("tokenSource must not be nil")
+	}
+	return &http.Client{
+		Transport: &oauth2.Transport{
+			Source: oauth2.ReuseTokenSource(nil, tokenSource),
+			Base:   defaultBaseTransport(),
+		},
+	}, nil
+}
+
+func newOauthClient(_ context.Context, tokenSource oauth2.TokenSource, timeout time.Duration) (*http.Client, error) {
+	if tokenSource == nil {
+		return nil, errors.New("tokenSource must not be nil")
+	}
 	if err := wait.PollImmediate(5*time.Second, timeout, func() (bool, error) {
 		if _, err := tokenSource.Token(); err != nil {
 			klog.Errorf("error fetching initial token: %v", err.Error())
@@ -461,37 +629,15 @@ func newOauthClient(ctx context.Context, tokenSource oauth2.TokenSource, timeout
 	}); err != nil {
 		return nil, err
 	}
-
-	// Configure custom transport with ResponseHeaderTimeout to ensure hung GCE API
-	// socket reads fail fast and release driver volume locks.
-	baseTransport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   30 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-		ResponseHeaderTimeout: 60 * time.Second,
-	}
-
-	customClient := &http.Client{
-		Transport: baseTransport,
-	}
-
-	ctxWithClient := context.WithValue(ctx, oauth2.HTTPClient, customClient)
-	return oauth2.NewClient(ctxWithClient, tokenSource), nil
+	return NewLazyOAuthHTTPClient(tokenSource)
 }
 
-func getProjectAndZone(config *ConfigFile) (string, string, error) {
+func getProjectAndZone(ctx context.Context, config *ConfigFile) (string, string, error) {
 	var err error
 
 	var zone string
 	if config == nil || config.Global.Zone == "" {
-		zone, err = metadata.Zone()
+		zone, err = metadataZone(ctx)
 		if err != nil {
 			return "", "", err
 		}
@@ -503,10 +649,7 @@ func getProjectAndZone(config *ConfigFile) (string, string, error) {
 
 	var projectID string
 	if config == nil || config.Global.ProjectId == "" {
-		// Project ID is not available from the local GCE cloud provider config file.
-		// This could happen if the driver is not running in the master VM.
-		// Defaulting to project ID from the Metadata server.
-		projectID, err = metadata.ProjectID()
+		projectID, err = metadataProjectID(ctx)
 		if err != nil {
 			return "", "", err
 		}

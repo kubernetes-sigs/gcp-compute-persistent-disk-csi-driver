@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 	"time"
 
@@ -43,9 +44,11 @@ type GCEDriver struct {
 	extraVolumeLabels map[string]string
 	extraTags         map[string]string
 
-	ids *GCEIdentityServer
-	ns  *GCENodeServer
-	cs  *GCEControllerServer
+	ids          *GCEIdentityServer
+	ns           *GCENodeServer
+	cs           *GCEControllerServer
+	csOverride   csi.ControllerServer
+	shutdownHook func()
 
 	vcap  []*csi.VolumeCapability_AccessMode
 	cscap []*csi.ControllerServiceCapability
@@ -96,6 +99,28 @@ func (gceDriver *GCEDriver) SetupGCEDriver(name, vendorVersion string, extraVolu
 	gceDriver.cs = controllerServer
 	gceDriver.ns = nodeServer
 
+	return nil
+}
+
+func (gceDriver *GCEDriver) SetControllerServer(cs csi.ControllerServer) {
+	gceDriver.csOverride = cs
+}
+
+func (gceDriver *GCEDriver) SetShutdownHook(fn func()) {
+	gceDriver.shutdownHook = fn
+}
+
+func (gceDriver *GCEDriver) GetControllerServiceCapabilities() []*csi.ControllerServiceCapability {
+	return slices.Clone(gceDriver.cscap)
+}
+
+func (gceDriver *GCEDriver) activeControllerServer() csi.ControllerServer {
+	if gceDriver.csOverride != nil {
+		return gceDriver.csOverride
+	}
+	if gceDriver.cs != nil {
+		return gceDriver.cs
+	}
 	return nil
 }
 
@@ -170,11 +195,19 @@ func NewNodeServer(gceDriver *GCEDriver, mounter *mount.SafeFormatAndMount, devi
 }
 
 func NewControllerServer(gceDriver *GCEDriver, cloudProvider gce.GCECompute, errorBackoffInitialDuration, errorBackoffMaxDuration time.Duration, fallbackRequisiteZones []string, enableStoragePools bool, enableDataCache bool, multiZoneVolumeHandleConfig MultiZoneVolumeHandleConfig, listVolumesConfig ListVolumesConfig, provisionableDisksConfig ProvisionableDisksConfig, enableHdHA bool, args *GCEControllerServerArgs) *GCEControllerServer {
+	if args == nil {
+		args = &GCEControllerServerArgs{}
+	}
+	volumeLocks := args.VolumeLocks
+	if volumeLocks == nil {
+		volumeLocks = common.NewVolumeLocks()
+	}
 	return &GCEControllerServer{
 		Driver:                      gceDriver,
 		CloudProvider:               cloudProvider,
+		nodeTopologyGetter:          args.NodeTopologyGetter,
 		volumeEntriesSeen:           map[string]int{},
-		volumeLocks:                 common.NewVolumeLocks(),
+		volumeLocks:                 volumeLocks,
 		errorBackoff:                newCsiErrorBackoff(errorBackoffInitialDuration, errorBackoffMaxDuration),
 		fallbackRequisiteZones:      fallbackRequisiteZones,
 		enableStoragePools:          enableStoragePools,
@@ -203,16 +236,20 @@ func (gceDriver *GCEDriver) Run(endpoint string, grpcLogCharCap int, enableOtelT
 	// In the future have this only run specific combinations of servers depending on which version this is.
 	// The schema for that was in util. basically it was just s.start but with some nil servers.
 
-	s.Start(endpoint, gceDriver.ids, gceDriver.cs, gceDriver.ns)
+	s.Start(endpoint, gceDriver.ids, gceDriver.activeControllerServer(), gceDriver.ns)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		gceDriver.shutdown(s)
 	}()
 
 	s.Wait()
+	stop()
+	<-shutdownDone
 }
 
 // Bounds on shutdown, which must finish well inside the pod's termination
@@ -242,5 +279,8 @@ func (gceDriver *GCEDriver) shutdown(s NonBlockingGRPCServer) {
 	}
 	if gceDriver.cs != nil && !gceDriver.cs.StopConversionWorkers(conversionWorkersStopTime) {
 		klog.Warningf("Background disk type conversion work did not stop within %v; it resumes from the PersistentVolume on restart", conversionWorkersStopTime)
+	}
+	if gceDriver.shutdownHook != nil {
+		gceDriver.shutdownHook()
 	}
 }
