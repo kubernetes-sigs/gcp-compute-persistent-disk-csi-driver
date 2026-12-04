@@ -47,6 +47,12 @@ cloud.google.com/go/longrunning/internal
 cloud.google.com/go/resourcemanager/apiv3
 cloud.google.com/go/resourcemanager/apiv3/resourcemanagerpb
 cloud.google.com/go/resourcemanager/internal
+# github.com/GoogleCloudPlatform/gke-enterprise-mt v1.37.12
+## explicit; go 1.26.0
+github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/apis/providerconfig/v1
+github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/gce
+github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/mtmetrics
+github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/providerconfigcr
 # github.com/GoogleCloudPlatform/k8s-cloud-provider v1.33.0
 ## explicit; go 1.21
 github.com/GoogleCloudPlatform/k8s-cloud-provider/pkg/cloud/meta
