@@ -491,6 +491,36 @@ func TestNodeGetVolumeLimits(t *testing.T) {
 			expVolumeLimit: 31,
 		},
 		{
+			name:           "z4d-highmem-8-highlssd",
+			machineType:    "z4d-highmem-8-highlssd",
+			expVolumeLimit: 15,
+		},
+		{
+			name:           "z4d-highmem-16-standardlssd",
+			machineType:    "z4d-highmem-16-standardlssd",
+			expVolumeLimit: 31,
+		},
+		{
+			name:           "z4d-highmem-64-standardlssd",
+			machineType:    "z4d-highmem-64-standardlssd",
+			expVolumeLimit: 63,
+		},
+		{
+			name:           "z4d-highmem-192-highlssd",
+			machineType:    "z4d-highmem-192-highlssd",
+			expVolumeLimit: 63,
+		},
+		{
+			name:           "z4d-highmem-384-standardlssd",
+			machineType:    "z4d-highmem-384-standardlssd",
+			expVolumeLimit: 127,
+		},
+		{
+			name:           "z4d-highmem-384-standardlssd-metal",
+			machineType:    "z4d-highmem-384-standardlssd-metal",
+			expVolumeLimit: z4dMetalHyperdiskLimit,
+		},
+		{
 			name:           "invalid gen4 machine type",
 			machineType:    "n4-highcpu-4xyz",
 			expVolumeLimit: volumeLimitBig,
