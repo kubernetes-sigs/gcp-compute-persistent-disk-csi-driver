@@ -52,7 +52,7 @@ import (
 type Environment string
 
 const (
-	TokenURL                        = "https://accounts.google.com/o/oauth2/token"
+	TokenURL = "https://accounts.google.com/o/oauth2/token"
 	// envGKEPDCSIVersion specifies the GKE component version when running on GKE
 	// (distinct from the upstream driver version in main.version).
 	envGKEPDCSIVersion              = "GKE_PDCSI_VERSION"
