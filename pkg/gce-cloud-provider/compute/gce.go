@@ -53,6 +53,8 @@ type Environment string
 
 const (
 	TokenURL                        = "https://accounts.google.com/o/oauth2/token"
+	// envGKEPDCSIVersion specifies the GKE component version when running on GKE
+	// (distinct from the upstream driver version in main.version).
 	envGKEPDCSIVersion              = "GKE_PDCSI_VERSION"
 	diskSourceURITemplateSingleZone = "projects/%s/zones/%s/disks/%s"       // {gce.projectID}/zones/{disk.Zone}/disks/{disk.Name}"
 	diskSourceURITemplateRegional   = "projects/%s/regions/%s/disks/%s"     //{gce.projectID}/regions/{disk.Region}/disks/repd"
