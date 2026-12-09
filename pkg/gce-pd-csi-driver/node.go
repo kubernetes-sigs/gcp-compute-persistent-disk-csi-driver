@@ -130,6 +130,7 @@ const (
 	a4xMetalHyperdiskLimit  int64 = 31
 	c3MetalHyperdiskLimit   int64 = 15
 	c4nMetalHyperdiskLimit  int64 = 31
+	z4dMetalHyperdiskLimit  int64 = 31
 	e4SharedCoreLimit       int64 = 7
 	e4CustomSharedCoreLimit int64 = 3
 	defaultLinuxFsType            = "ext4"
@@ -954,6 +955,9 @@ func (ns *GCENodeServer) getVolumeLimits(ctx context.Context, node *corev1.Node)
 	if strings.HasPrefix(machineType, "c4n-") && strings.HasSuffix(machineType, "-metal") {
 		return c4nMetalHyperdiskLimit, nil
 	}
+	if strings.HasPrefix(machineType, "z4d-") && strings.HasSuffix(machineType, "-metal") {
+		return z4dMetalHyperdiskLimit, nil
+	}
 	switch {
 	case machineType == "e4-micro", machineType == "e4-small", machineType == "e4-medium":
 		return e4SharedCoreLimit, nil
@@ -964,7 +968,7 @@ func (ns *GCENodeServer) getVolumeLimits(ctx context.Context, node *corev1.Node)
 	}
 
 	// Process gen4 machine attach limits which include vCPUs in the machine type
-	gen4MachineTypesPrefix := []string{"c4a-", "c4-", "c4n-", "n4-", "c4d-", "n4d-", "n4a-", "e4-"}
+	gen4MachineTypesPrefix := []string{"c4a-", "c4-", "c4n-", "n4-", "c4d-", "n4d-", "n4a-", "e4-", "z4d-"}
 	for _, gen4Prefix := range gen4MachineTypesPrefix {
 		if strings.HasPrefix(machineType, gen4Prefix) {
 			machineTypeSlice := strings.Split(machineType, "-")

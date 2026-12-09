@@ -212,3 +212,11 @@ var E4MachineHyperdiskAttachLimitMap = []MachineHyperdiskLimit{
 	{Max: 31, Value: 15},
 	{Max: 32, Value: 31},
 }
+
+// Z4D Machine Types - Hyperdisk Balanced Limits
+var Z4DMachineHyperdiskAttachLimitMap = []MachineHyperdiskLimit{
+	{Max: 15, Value: 15},
+	{Max: 63, Value: 31},
+	{Max: 383, Value: 63},
+	{Max: 384, Value: 127},
+}
