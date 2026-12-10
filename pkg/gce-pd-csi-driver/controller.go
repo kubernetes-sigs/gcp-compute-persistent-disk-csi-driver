@@ -54,10 +54,19 @@ import (
 	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/parameters"
 )
 
+// NodeTopologyGetter abstracts Node lookups so multi-tenant controllers can
+// inject tenant-scoped informer caches instead of the singleton API client.
+type NodeTopologyGetter interface {
+	GetNode(ctx context.Context, nodeName string) (*v1.Node, error)
+	ListNodes(ctx context.Context) ([]*v1.Node, error)
+}
+
 type GCEControllerServer struct {
 	Driver        *GCEDriver
 	CloudProvider gce.GCECompute
 	Metrics       metrics.MetricsManager
+
+	nodeTopologyGetter NodeTopologyGetter
 
 	volumeEntries     []*csi.ListVolumesResponse_Entry
 	volumeEntriesSeen map[string]int
@@ -192,6 +201,9 @@ type GCEControllerServerArgs struct {
 	EnablePdConversion       bool
 	EnableDiskTypeConversion bool
 	ClusterOwnershipID       string
+
+	VolumeLocks        *common.VolumeLocks
+	NodeTopologyGetter NodeTopologyGetter
 }
 
 type MultiZoneVolumeHandleConfig struct {
@@ -3066,7 +3078,12 @@ func (gceCS *GCEControllerServer) optedInForSlowConversion(ctx context.Context, 
 	}
 
 	// 3. Check Node
-	node, err := k8sclient.GetNodeWithRetry(ctx, instanceName)
+	var node *v1.Node
+	if gceCS.nodeTopologyGetter != nil {
+		node, err = gceCS.nodeTopologyGetter.GetNode(ctx, instanceName)
+	} else {
+		node, err = k8sclient.GetNodeWithRetry(ctx, instanceName)
+	}
 	if err != nil {
 		return false, status.Errorf(codes.Internal, "failed to get Node %s: %v", instanceName, err)
 	}

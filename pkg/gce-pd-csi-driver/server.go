@@ -15,6 +15,7 @@ limitations under the License.
 package gceGCEDriver
 
 import (
+	"errors"
 	"net"
 	"net/url"
 	"os"
@@ -48,20 +49,37 @@ func NewNonBlockingGRPCServer(enableOtelTracing bool, metricsManager *metrics.Me
 // NonBlocking server
 type nonBlockingGRPCServer struct {
 	wg             sync.WaitGroup
+	mu             sync.Mutex
+	stopped        bool
 	server         *grpc.Server
 	otelTracing    bool
 	metricsManager *metrics.MetricsManager
 }
 
 func (s *nonBlockingGRPCServer) Start(endpoint string, ids csi.IdentityServer, cs csi.ControllerServer, ns csi.NodeServer) {
-	listener, server := s.setup(endpoint, ids, cs, ns)
-	s.server = server
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
 
+	listener, server := s.setup(endpoint, ids, cs, ns)
+
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		_ = listener.Close()
+		return
+	}
+	s.server = server
 	s.wg.Add(1)
+	s.mu.Unlock()
+
 	go func() {
 		defer s.wg.Done()
 		klog.V(4).Infof("Listening for connections on address: %#v", listener.Addr())
-		if err := server.Serve(listener); err != nil {
+		if err := server.Serve(listener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 			klog.Fatalf("Failed to serve: %v", err.Error())
 		}
 	}()
@@ -72,11 +90,23 @@ func (s *nonBlockingGRPCServer) Wait() {
 }
 
 func (s *nonBlockingGRPCServer) Stop() {
-	s.server.GracefulStop()
+	s.mu.Lock()
+	s.stopped = true
+	srv := s.server
+	s.mu.Unlock()
+	if srv != nil {
+		srv.GracefulStop()
+	}
 }
 
 func (s *nonBlockingGRPCServer) ForceStop() {
-	s.server.Stop()
+	s.mu.Lock()
+	s.stopped = true
+	srv := s.server
+	s.mu.Unlock()
+	if srv != nil {
+		srv.Stop()
+	}
 }
 
 func (s *nonBlockingGRPCServer) setup(endpoint string, ids csi.IdentityServer, cs csi.ControllerServer, ns csi.NodeServer) (net.Listener, *grpc.Server) {

@@ -23,9 +23,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"cloud.google.com/go/compute/metadata"
 	"golang.org/x/oauth2"
 
 	"google.golang.org/api/compute/v1"
@@ -311,5 +314,88 @@ func TestNewOauthClient_TransportConfig(t *testing.T) {
 	}
 	if baseTransport.DialContext == nil {
 		t.Errorf("expected DialContext to be non-nil")
+	}
+}
+
+type failingTokenSource struct{ calls int }
+
+func (f *failingTokenSource) Token() (*oauth2.Token, error) {
+	f.calls++
+	return nil, errors.New("boom")
+}
+
+func TestNewLazyOAuthHTTPClientSharesTransportAndIsLazy(t *testing.T) {
+	if _, err := NewLazyOAuthHTTPClient(nil); err == nil {
+		t.Fatal("expected error for nil tokenSource")
+	}
+	ts := &failingTokenSource{}
+	c1, err := NewLazyOAuthHTTPClient(ts)
+	if err != nil {
+		t.Fatalf("NewLazyOAuthHTTPClient: %v", err)
+	}
+	c2, err := NewLazyOAuthHTTPClient(&mockTokenSource{})
+	if err != nil {
+		t.Fatalf("NewLazyOAuthHTTPClient(2): %v", err)
+	}
+	if ts.calls != 0 {
+		t.Fatalf("expected lazy client not to fetch token, got %d calls", ts.calls)
+	}
+	t1 := c1.Transport.(*oauth2.Transport).Base.(*http.Transport)
+	t2 := c2.Transport.(*oauth2.Transport).Base.(*http.Transport)
+	if t1 != t2 || t1.MaxIdleConnsPerHost != 100 {
+		t.Fatalf("expected shared base transport with MaxIdleConnsPerHost=100, got %p vs %p (%d)", t1, t2, t1.MaxIdleConnsPerHost)
+	}
+}
+
+func TestNewCloudProviderFromHTTPClientAndEndpointCopy(t *testing.T) {
+	baseURL, _ := url.Parse("https://compute.example.com")
+	hc := &http.Client{}
+	cp, err := NewCloudProviderFromHTTPClient(context.Background(), hc, CloudProviderOptions{
+		VendorVersion:   "v1.0.0",
+		Project:         "tenant-proj",
+		Zone:            "us-central1-a",
+		ComputeEndpoint: baseURL,
+	})
+	if err != nil {
+		t.Fatalf("NewCloudProviderFromHTTPClient: %v", err)
+	}
+	if baseURL.Path != "" {
+		t.Fatalf("ComputeEndpoint mutated to %q", baseURL.Path)
+	}
+	if cp.httpClient != hc || cp.project != "tenant-proj" || cp.zone != "us-central1-a" {
+		t.Fatalf("unexpected CloudProvider fields: %+v", cp)
+	}
+	if _, err := NewCloudProviderFromHTTPClient(context.Background(), nil, CloudProviderOptions{Project: "p", Zone: "z"}); err == nil {
+		t.Fatal("expected error for nil httpClient")
+	}
+	if _, err := NewCloudProviderFromHTTPClient(context.Background(), hc, CloudProviderOptions{}); err == nil {
+		t.Fatal("expected error for empty project/zone")
+	}
+}
+
+func TestReadProjectAndZone(t *testing.T) {
+	origOnGCE, origGet := metadataOnGCE, metadataGet
+	t.Cleanup(func() { metadataOnGCE, metadataGet = origOnGCE, origGet })
+
+	cfgPath := filepath.Join(t.TempDir(), "gce.conf")
+	if err := os.WriteFile(cfgPath, []byte("[global]\nproject-id = host-proj\nzone = us-central1-a\ntoken-url = https://alt.example/token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	metadataOnGCE = func(context.Context) bool { return false }
+	proj, zone, ud, err := ReadProjectAndZone(context.Background(), cfgPath)
+	if err != nil || proj != "host-proj" || zone != "us-central1-a" || ud != "" {
+		t.Fatalf("ReadProjectAndZone = (%q, %q, %q, %v)", proj, zone, ud, err)
+	}
+
+	metadataOnGCE = func(context.Context) bool { return true }
+	metadataGet = func(context.Context, string) (string, error) { return "", metadata.NotDefinedError("universe") }
+	if _, _, ud, err := ReadProjectAndZone(context.Background(), cfgPath); err != nil || ud != "" {
+		t.Fatalf("NotDefinedError = (%q, %v); want empty, nil", ud, err)
+	}
+
+	metadataGet = func(context.Context, string) (string, error) { return "", errors.New("md down") }
+	if _, _, _, err := ReadProjectAndZone(context.Background(), cfgPath); err == nil {
+		t.Fatal("expected metadata error when universe domain lookup fails")
 	}
 }
