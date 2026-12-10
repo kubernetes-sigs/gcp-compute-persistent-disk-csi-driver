@@ -39,9 +39,9 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	kmspb "cloud.google.com/go/kms/apiv1/kmspb"
 	compute "google.golang.org/api/compute/v1"
 	"google.golang.org/api/iterator"
-	kmspb "google.golang.org/genproto/googleapis/cloud/kms/v1"
 	fieldmask "google.golang.org/genproto/protobuf/field_mask"
 )
 
