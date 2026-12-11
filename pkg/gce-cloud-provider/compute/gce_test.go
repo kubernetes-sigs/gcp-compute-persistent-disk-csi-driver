@@ -34,6 +34,7 @@ import (
 
 	"google.golang.org/api/compute/v1"
 	"google.golang.org/api/googleapi"
+	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/constants"
 )
 
 type mockTokenSource struct{}
@@ -421,18 +422,33 @@ func TestComputeUserAgent(t *testing.T) {
 		{
 			name:         "GKE_PDCSI_VERSION set",
 			pdcsiVersion: "1.37.23",
-			want:         "GCE CSI Driver/v1.15.0 (gke-pd-csi/1.37.23)",
+			want:         defaultUA + " gke-pd-csi/1.37.23",
 		},
 		{
 			name:         "GKE_PDCSI_VERSION trimmed",
 			pdcsiVersion: " 1.37.23 ",
-			want:         "GCE CSI Driver/v1.15.0 (gke-pd-csi/1.37.23)",
+			want:         defaultUA + " gke-pd-csi/1.37.23",
+		},
+		{
+			name:         "GKE_PDCSI_VERSION with build metadata",
+			pdcsiVersion: "1.37.23+gke.1",
+			want:         defaultUA + " gke-pd-csi/1.37.23+gke.1",
+		},
+		{
+			name:         "invalid newline rejected",
+			pdcsiVersion: "1.37.23\r\nbad",
+			want:         defaultUA,
+		},
+		{
+			name:         "invalid space and paren rejected",
+			pdcsiVersion: "1.37.23) bad",
+			want:         defaultUA,
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(envGKEPDCSIVersion, tc.pdcsiVersion)
+			t.Setenv(constants.EnvGKEPDCSIVersion, tc.pdcsiVersion)
 			if got := computeUserAgent("v1.15.0"); got != tc.want {
 				t.Errorf("computeUserAgent() = %q, want %q", got, tc.want)
 			}
@@ -441,8 +457,8 @@ func TestComputeUserAgent(t *testing.T) {
 }
 
 func TestCreateCloudServices_UserAgent(t *testing.T) {
-	t.Setenv(envGKEPDCSIVersion, "1.37.23")
-	const want = "GCE CSI Driver/test-version (gke-pd-csi/1.37.23)"
+	t.Setenv(constants.EnvGKEPDCSIVersion, "1.37.23")
+	want := fmt.Sprintf("GCE CSI Driver/test-version (%s %s) gke-pd-csi/1.37.23", runtime.GOOS, runtime.GOARCH)
 	ctx := context.Background()
 
 	v1Svc, err := createCloudService(ctx, "test-version", nil, &mockTokenSource{}, nil, EnvironmentProduction, true, 5*time.Second, "")
@@ -467,5 +483,23 @@ func TestCreateCloudServices_UserAgent(t *testing.T) {
 	}
 	if alphaSvc.UserAgent != want {
 		t.Errorf("createAlphaCloudService().UserAgent = %q, want %q", alphaSvc.UserAgent, want)
+	}
+
+	cp, err := NewCloudProviderFromHTTPClient(ctx, &http.Client{}, CloudProviderOptions{
+		Project:       "p",
+		Zone:          "z",
+		VendorVersion: "test-version",
+	})
+	if err != nil {
+		t.Fatalf("NewCloudProviderFromHTTPClient() unexpected error: %v", err)
+	}
+	if cp.service.UserAgent != want {
+		t.Errorf("NewCloudProviderFromHTTPClient().service.UserAgent = %q, want %q", cp.service.UserAgent, want)
+	}
+	if cp.betaService.UserAgent != want {
+		t.Errorf("NewCloudProviderFromHTTPClient().betaService.UserAgent = %q, want %q", cp.betaService.UserAgent, want)
+	}
+	if cp.alphaService.UserAgent != want {
+		t.Errorf("NewCloudProviderFromHTTPClient().alphaService.UserAgent = %q, want %q", cp.alphaService.UserAgent, want)
 	}
 }

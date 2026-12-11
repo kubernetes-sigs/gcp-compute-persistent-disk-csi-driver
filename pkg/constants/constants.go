@@ -23,6 +23,10 @@ import (
 const (
 	DriverName = "pd.csi.storage.gke.io"
 
+	// EnvGKEPDCSIVersion specifies the GKE component version when running on GKE
+	// (distinct from the upstream driver version in main.version).
+	EnvGKEPDCSIVersion = "GKE_PDCSI_VERSION"
+
 	// Keys for Topology. This key will be shared amongst drivers from GCP
 	TopologyKeyZone = "topology.gke.io/zone"
 
