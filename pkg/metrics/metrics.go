@@ -29,12 +29,10 @@ import (
 	"k8s.io/klog/v2"
 	"k8s.io/mount-utils"
 	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/common"
+	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/constants"
 )
 
 const (
-	// envGKEPDCSIVersion is an environment variable set in the PDCSI controller manifest
-	// with the current version of the GKE component.
-	envGKEPDCSIVersion               = "GKE_PDCSI_VERSION"
 	pdcsiDriverName                  = "pd.csi.storage.gke.io"
 	DefaultDiskTypeForMetric         = "unknownDiskType"
 	DefaultEnableConfidentialCompute = "unknownConfidentialMode"
@@ -116,10 +114,10 @@ func (mm *MetricsManager) RegisterUnexpectedDevicePathChangesMetric() {
 }
 
 func (mm *MetricsManager) recordComponentVersionMetric() error {
-	v := getEnvVar(envGKEPDCSIVersion)
+	v := getEnvVar(constants.EnvGKEPDCSIVersion)
 	if v == "" {
 		klog.V(2).Info("Skip emitting component version metric")
-		return fmt.Errorf("Failed to register GKE component version metric, env variable %v not defined", envGKEPDCSIVersion)
+		return fmt.Errorf("Failed to register GKE component version metric, env variable %v not defined", constants.EnvGKEPDCSIVersion)
 	}
 
 	gkeComponentVersion.WithLabelValues(v).Set(1.0)
@@ -205,7 +203,7 @@ func getEnvVar(envVarName string) string {
 }
 
 func IsGKEComponentVersionAvailable() bool {
-	if getEnvVar(envGKEPDCSIVersion) == "" {
+	if getEnvVar(constants.EnvGKEPDCSIVersion) == "" {
 		return false
 	}
 

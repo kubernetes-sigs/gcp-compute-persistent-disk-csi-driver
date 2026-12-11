@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 
 	"google.golang.org/api/compute/v1"
 	"google.golang.org/api/googleapi"
+	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/constants"
 )
 
 type mockTokenSource struct{}
@@ -397,5 +399,107 @@ func TestReadProjectAndZone(t *testing.T) {
 	metadataGet = func(context.Context, string) (string, error) { return "", errors.New("md down") }
 	if _, _, _, err := ReadProjectAndZone(context.Background(), cfgPath); err == nil {
 		t.Fatal("expected metadata error when universe domain lookup fails")
+	}
+}
+
+func TestComputeUserAgent(t *testing.T) {
+	defaultUA := fmt.Sprintf("GCE CSI Driver/v1.15.0 (%s %s)", runtime.GOOS, runtime.GOARCH)
+	testCases := []struct {
+		name         string
+		pdcsiVersion string
+		want         string
+	}{
+		{
+			name:         "unset",
+			pdcsiVersion: "",
+			want:         defaultUA,
+		},
+		{
+			name:         "whitespace only",
+			pdcsiVersion: "   ",
+			want:         defaultUA,
+		},
+		{
+			name:         "GKE_PDCSI_VERSION set",
+			pdcsiVersion: "1.37.23",
+			want:         defaultUA + " gke-pd-csi/1.37.23",
+		},
+		{
+			name:         "GKE_PDCSI_VERSION trimmed",
+			pdcsiVersion: " 1.37.23 ",
+			want:         defaultUA + " gke-pd-csi/1.37.23",
+		},
+		{
+			name:         "GKE_PDCSI_VERSION with build metadata",
+			pdcsiVersion: "1.37.23+gke.1",
+			want:         defaultUA + " gke-pd-csi/1.37.23+gke.1",
+		},
+		{
+			name:         "invalid newline rejected",
+			pdcsiVersion: "1.37.23\r\nbad",
+			want:         defaultUA,
+		},
+		{
+			name:         "invalid space and paren rejected",
+			pdcsiVersion: "1.37.23) bad",
+			want:         defaultUA,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(constants.EnvGKEPDCSIVersion, tc.pdcsiVersion)
+			if got := computeUserAgent("v1.15.0"); got != tc.want {
+				t.Errorf("computeUserAgent() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCreateCloudServices_UserAgent(t *testing.T) {
+	t.Setenv(constants.EnvGKEPDCSIVersion, "1.37.23")
+	want := fmt.Sprintf("GCE CSI Driver/test-version (%s %s) gke-pd-csi/1.37.23", runtime.GOOS, runtime.GOARCH)
+	ctx := context.Background()
+
+	v1Svc, err := createCloudService(ctx, "test-version", nil, &mockTokenSource{}, nil, EnvironmentProduction, true, 5*time.Second, "")
+	if err != nil {
+		t.Fatalf("createCloudService() unexpected error: %v", err)
+	}
+	if v1Svc.UserAgent != want {
+		t.Errorf("createCloudService().UserAgent = %q, want %q", v1Svc.UserAgent, want)
+	}
+
+	betaSvc, err := createBetaCloudService(ctx, "test-version", nil, &mockTokenSource{}, nil, EnvironmentProduction, true, 5*time.Second, "")
+	if err != nil {
+		t.Fatalf("createBetaCloudService() unexpected error: %v", err)
+	}
+	if betaSvc.UserAgent != want {
+		t.Errorf("createBetaCloudService().UserAgent = %q, want %q", betaSvc.UserAgent, want)
+	}
+
+	alphaSvc, err := createAlphaCloudService(ctx, "test-version", nil, &mockTokenSource{}, nil, EnvironmentProduction, true, 5*time.Second, "")
+	if err != nil {
+		t.Fatalf("createAlphaCloudService() unexpected error: %v", err)
+	}
+	if alphaSvc.UserAgent != want {
+		t.Errorf("createAlphaCloudService().UserAgent = %q, want %q", alphaSvc.UserAgent, want)
+	}
+
+	cp, err := NewCloudProviderFromHTTPClient(ctx, &http.Client{}, CloudProviderOptions{
+		Project:       "p",
+		Zone:          "z",
+		VendorVersion: "test-version",
+	})
+	if err != nil {
+		t.Fatalf("NewCloudProviderFromHTTPClient() unexpected error: %v", err)
+	}
+	if cp.service.UserAgent != want {
+		t.Errorf("NewCloudProviderFromHTTPClient().service.UserAgent = %q, want %q", cp.service.UserAgent, want)
+	}
+	if cp.betaService.UserAgent != want {
+		t.Errorf("NewCloudProviderFromHTTPClient().betaService.UserAgent = %q, want %q", cp.betaService.UserAgent, want)
+	}
+	if cp.alphaService.UserAgent != want {
+		t.Errorf("NewCloudProviderFromHTTPClient().alphaService.UserAgent = %q, want %q", cp.alphaService.UserAgent, want)
 	}
 }
