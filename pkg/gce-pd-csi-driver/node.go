@@ -34,6 +34,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/wait"
 	volumehelpers "k8s.io/cloud-provider/volume/helpers"
 	"k8s.io/klog/v2"
 	"k8s.io/mount-utils"
@@ -87,7 +88,8 @@ type GCENodeServer struct {
 	// A cache of the device paths for the volumes that are attached to the node.
 	DeviceCache *linkcache.DeviceCache
 
-	EnableDynamicVolumes bool
+	EnableDynamicVolumes  bool
+	diskTypeLabelsTimeout time.Duration
 }
 
 type NodeServerArgs struct {
@@ -109,7 +111,8 @@ type NodeServerArgs struct {
 	MetricsManager *metrics.MetricsManager
 	DeviceCache    *linkcache.DeviceCache
 
-	EnableDynamicVolumes bool
+	EnableDynamicVolumes  bool
+	DiskTypeLabelsTimeout time.Duration
 }
 
 var _ csi.NodeServer = &GCENodeServer{}
@@ -153,6 +156,8 @@ var (
 	btrfsDynamicReclaimDataRegex     = regexp.MustCompile(btrfsDynamicReclaimDataRegexPattern)
 	btrfsDynamicReclaimMetadataRegex = regexp.MustCompile(btrfsDynamicReclaimMetadataRegexPattern)
 	btrfsReadAheadKBRegex            = regexp.MustCompile(btrfsReadAheadKBRegexPattern)
+
+	diskTypeLabelsPollInterval = 2 * time.Second
 )
 
 type btrfsFlags struct {
@@ -753,6 +758,7 @@ func (ns *GCENodeServer) NodeGetInfo(ctx context.Context, req *csi.NodeGetInfoRe
 	}
 
 	if ns.EnableDynamicVolumes {
+		node = ns.waitForDiskTypeLabels(ctx, node)
 		labels, err := ns.getDiskTypeLabels(node)
 		if err != nil {
 			klog.Errorf("Failed to fetch disk type topology labels: %v", err)
@@ -1031,6 +1037,39 @@ func getAttachLimitsOverrideFromNodeLabel(node *corev1.Node) (int64, error) {
 		return attachLimitOverrideForNode, nil
 	}
 	return 0, nil
+}
+
+// The disk type labels are added to a new node asynchronously, and the kubelet
+// registers the topology returned by NodeGetInfo only once.
+func (ns *GCENodeServer) waitForDiskTypeLabels(ctx context.Context, node *corev1.Node) *corev1.Node {
+	if node == nil || ns.diskTypeLabelsTimeout <= 0 || hasDiskTypeLabels(node) {
+		return node
+	}
+
+	klog.Infof("Node %s has no disk type labels yet, waiting up to %v for them", node.Name, ns.diskTypeLabelsTimeout)
+	err := wait.PollUntilContextTimeout(ctx, diskTypeLabelsPollInterval, ns.diskTypeLabelsTimeout, false, func(ctx context.Context) (bool, error) {
+		latest, err := k8sclient.GetNode(ctx, node.Name)
+		if err != nil {
+			klog.Warningf("Failed to get node %s while waiting for its disk type labels: %v", node.Name, err)
+			return false, nil
+		}
+		node = latest
+		return hasDiskTypeLabels(node), nil
+	})
+	if err != nil {
+		klog.Warningf("Node %s still has no disk type labels after %v, dynamic volumes on this node will use the preferred disk type of their StorageClass: %v", node.Name, ns.diskTypeLabelsTimeout, err)
+	}
+
+	return node
+}
+
+func hasDiskTypeLabels(node *corev1.Node) bool {
+	for k := range node.GetLabels() {
+		if common.HasDiskTypeLabelKeyPrefix(k) {
+			return true
+		}
+	}
+	return false
 }
 
 func (ns *GCENodeServer) getDiskTypeLabels(node *corev1.Node) (map[string]string, error) {
