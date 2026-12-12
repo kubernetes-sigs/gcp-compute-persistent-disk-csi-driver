@@ -47,6 +47,12 @@ cloud.google.com/go/longrunning/internal
 cloud.google.com/go/resourcemanager/apiv3
 cloud.google.com/go/resourcemanager/apiv3/resourcemanagerpb
 cloud.google.com/go/resourcemanager/internal
+# github.com/GoogleCloudPlatform/gke-enterprise-mt v1.37.12
+## explicit; go 1.26.0
+github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/apis/providerconfig/v1
+github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/gce
+github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/mtmetrics
+github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/providerconfigcr
 # github.com/GoogleCloudPlatform/k8s-cloud-provider v1.33.0
 ## explicit; go 1.21
 github.com/GoogleCloudPlatform/k8s-cloud-provider/pkg/cloud/meta
@@ -274,6 +280,9 @@ github.com/kubernetes-csi/csi-proxy/client/groups/volume/v1beta1
 ## explicit; go 1.23.0
 github.com/kubernetes-csi/csi-test/v5/pkg/sanity
 github.com/kubernetes-csi/csi-test/v5/utils
+# github.com/kylelemons/godebug v1.1.0
+## explicit; go 1.11
+github.com/kylelemons/godebug/diff
 # github.com/magiconair/properties v1.8.5
 ## explicit; go 1.13
 github.com/magiconair/properties
@@ -347,6 +356,9 @@ github.com/prometheus/client_golang/prometheus/collectors
 github.com/prometheus/client_golang/prometheus/internal
 github.com/prometheus/client_golang/prometheus/promhttp
 github.com/prometheus/client_golang/prometheus/promhttp/internal
+github.com/prometheus/client_golang/prometheus/testutil
+github.com/prometheus/client_golang/prometheus/testutil/promlint
+github.com/prometheus/client_golang/prometheus/testutil/promlint/validations
 # github.com/prometheus/client_model v0.6.2
 ## explicit; go 1.22.0
 github.com/prometheus/client_model/go
