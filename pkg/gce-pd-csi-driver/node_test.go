@@ -36,10 +36,15 @@ import (
 	"google.golang.org/protobuf/testing/protocmp"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/mount-utils"
 	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/constants"
 	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/deviceutils"
 	metadataservice "sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/gce-cloud-provider/metadata"
+	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/k8sclient"
 	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/linkcache"
 	mountmanager "sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/mount-manager"
 )
@@ -2038,6 +2043,98 @@ func TestGetDiskTypeLabels(t *testing.T) {
 
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Fatalf("unexpected topology labels (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestWaitForDiskTypeLabels(t *testing.T) {
+	const (
+		nodeName      = "test-node"
+		diskTypeLabel = constants.DiskTypeKeyPrefix + "/hyperdisk-balanced"
+		anyGets       = -1
+	)
+	unlabeledNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}
+	labeledNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName, Labels: map[string]string{diskTypeLabel: "true"}}}
+
+	testCases := []struct {
+		desc            string
+		node            *corev1.Node
+		timeout         time.Duration
+		getsBeforeLabel int
+		wantLabeled     bool
+		wantGets        int
+	}{
+		{
+			desc:        "node already labeled",
+			node:        labeledNode,
+			timeout:     time.Second,
+			wantLabeled: true,
+			wantGets:    0,
+		},
+		{
+			desc:            "node labeled while waiting",
+			node:            unlabeledNode,
+			timeout:         time.Second,
+			getsBeforeLabel: 2,
+			wantLabeled:     true,
+			wantGets:        3,
+		},
+		{
+			desc:            "node never labeled",
+			node:            unlabeledNode,
+			timeout:         50 * time.Millisecond,
+			getsBeforeLabel: -1,
+			wantLabeled:     false,
+			wantGets:        anyGets,
+		},
+		{
+			desc:        "wait disabled",
+			node:        unlabeledNode,
+			timeout:     0,
+			wantLabeled: false,
+			wantGets:    0,
+		},
+		{
+			desc:     "node not found",
+			node:     nil,
+			timeout:  time.Second,
+			wantGets: 0,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.desc, func(t *testing.T) {
+			gets := 0
+			clientset := fake.NewSimpleClientset()
+			clientset.PrependReactor("get", "nodes", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+				gets++
+				if tc.getsBeforeLabel >= 0 && gets > tc.getsBeforeLabel {
+					return true, labeledNode.DeepCopy(), nil
+				}
+				return true, unlabeledNode.DeepCopy(), nil
+			})
+			originalGetClient := k8sclient.GetClient
+			originalPollInterval := diskTypeLabelsPollInterval
+			k8sclient.GetClient = func() (kubernetes.Interface, error) { return clientset, nil }
+			diskTypeLabelsPollInterval = time.Millisecond
+			t.Cleanup(func() {
+				k8sclient.GetClient = originalGetClient
+				diskTypeLabelsPollInterval = originalPollInterval
+			})
+
+			gceDriver := getTestGCEDriverWithCustomMounter(t, mountmanager.NewFakeSafeMounter(), &NodeServerArgs{DiskTypeLabelsTimeout: tc.timeout})
+			got := gceDriver.ns.waitForDiskTypeLabels(context.Background(), tc.node)
+
+			if tc.node == nil {
+				if got != nil {
+					t.Fatalf("expected nil node, got %v", got)
+				}
+			} else if gotLabeled := hasDiskTypeLabels(got); gotLabeled != tc.wantLabeled {
+				t.Fatalf("expected node labeled %t, got %t", tc.wantLabeled, gotLabeled)
+			}
+			if tc.wantGets != anyGets && gets != tc.wantGets {
+				t.Fatalf("expected %d node gets, got %d", tc.wantGets, gets)
 			}
 		})
 	}

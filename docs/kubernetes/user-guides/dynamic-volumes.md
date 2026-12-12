@@ -24,6 +24,8 @@ The label format is: `"disk-type.gke.io/{DISK_TYPE}": "true"`. For example, a No
 
 > **Tip:** You can use the helper script located at [`deploy/disk_type_labels.sh`](../../../deploy/disk_type_labels.sh) to generate the correct labels for a specific machine type. Alternatively, deploy the [node labeler controller](../../../cmd/gce-pd-node-labeler/main.go) to automatically apply these labels.
 
+> **Note:** The node labeler labels new nodes asynchronously. When a node has no disk type label yet, the PD CSI **Node** waits up to `--disk-type-labels-timeout` (default `60s`) for one before it registers, because the node's supported disk types are only read at registration. Set it to `0` to register without waiting.
+
 > **Recommendation**: Use these labels with the `disk-topology` feature enabled and [use-allowed-disk-topology](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/hyperdisk#supported_node_scheduling) parameter to improve stateful workload placement. 
 
 ---
