@@ -25,6 +25,7 @@ const (
 	mainLvSuffix               = "csi-main"
 	raidedLocalSsdName         = "csi-driver-data-cache"
 	raidMode                   = "0"
+	lvmNoBackupConfig          = "backup { backup = 0 archive = 0 }"
 	maxAllowedChunks   int64   = 1000000 // This is the max allowed chunks for LVM
 	GiB                float64 = 1024 * 1024 * 1024
 	KiB                float64 = 1024
@@ -46,6 +47,25 @@ var (
 // output. It is a variable so that unit tests can fake mdadm.
 var runMdadm = func(args ...string) ([]byte, error) {
 	return common.RunCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "mdadm", args...)
+}
+
+// runCommand runs a command with the given arguments and returns its combined
+// output. It is a variable so that unit tests can fake LVM commands.
+var runCommand = common.RunCommand
+
+// withNoBackupConfig returns an LVM --config string that disables metadata
+// backups and archives, preserving any existing config sections (such as
+// devices { filter = ... }) in a single --config value because LVM rejects
+// repeated --config flags.
+func withNoBackupConfig(configFilter string) string {
+	trimmed := strings.TrimSpace(configFilter)
+	if trimmed == "" {
+		return lvmNoBackupConfig
+	}
+	if strings.Contains(trimmed, lvmNoBackupConfig) {
+		return trimmed
+	}
+	return trimmed + " " + lvmNoBackupConfig
 }
 
 // mdArray is an md array listed by `mdadm --detail --scan`.
@@ -154,6 +174,64 @@ func fetchRAIDedLocalSsdPath() (string, error) {
 	return path, nil
 }
 
+func getVgUuid(vgName string, excludedPvPaths ...string) (string, error) {
+	args := []string{
+		"--noheadings",
+		"-o",
+		"vg_uuid",
+		vgName,
+	}
+	var configFilter string
+	if len(excludedPvPaths) > 0 {
+		var filters []string
+		for _, pvPath := range excludedPvPaths {
+			if pvPath == "" {
+				continue
+			}
+			resolvedPvPath, err := filepath.EvalSymlinks(pvPath)
+			if err != nil {
+				resolvedPvPath = pvPath
+			}
+			filters = append(filters, fmt.Sprintf("\"r|^%s$|\"", resolvedPvPath))
+		}
+		if len(filters) > 0 {
+			filters = append(filters, "\"a|.*|\"")
+			configFilter = fmt.Sprintf("devices { filter = [ %s ] }", strings.Join(filters, ", "))
+		}
+	}
+	args = append(args, "--config", withNoBackupConfig(configFilter))
+	output, err := runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgs", args...)
+	if err != nil {
+		return "", err
+	}
+	return parseVgsUuid(string(output)), nil
+}
+
+// parseVgsUuid extracts the VG UUID from the combined stdout/stderr output of
+// `vgs --noheadings -o vg_uuid <vgName>`.
+//
+// Because common.RunCommand uses CombinedOutput, stderr warning lines such as
+// "WARNING: VG ... is missing PV ..." or "WARNING: PV ... is marked in use ..."
+// may precede or follow the vg_uuid line and must be ignored.
+func parseVgsUuid(output string) string {
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "WARNING:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) != 1 {
+			continue
+		}
+		vgUuid := fields[0]
+		if vgUuid == "-" || !isValidVGName(vgUuid) {
+			continue
+		}
+		return vgUuid
+	}
+	return ""
+}
+
 func setupCaching(devicePath string, req *csi.NodeStageVolumeRequest, nodeId string) (string, error) {
 
 	// The device path may have changed after rebooting, so we need to fetch the path again
@@ -164,13 +242,33 @@ func setupCaching(devicePath string, req *csi.NodeStageVolumeRequest, nodeId str
 
 	volumeId := req.GetVolumeId()
 	volumeGroupName := getVolumeGroupName(nodeId)
-	mainDevicePath := "/dev/" + volumeGroupName + "/" + getLvName(mainLvSuffix, volumeId)
 	mainLvName := getLvName(mainLvSuffix, volumeId)
+	mainDevicePath := "/dev/" + volumeGroupName + "/" + mainLvName
+
+	// Refresh LVM device cache to ensure newly attached GCE PD is fully scanned (Comment: Refresh LVM cache)
+	_, _ = runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "pvscan", []string{"--cache", "--config", lvmNoBackupConfig}...)
+	_, _ = runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgscan", []string{"--cache", "--config", lvmNoBackupConfig}...)
+
+	// Resolve any stale duplicate Volume Group name conflicts from preemption events
+	hasConflict, staleVgUuid, err := detectPreemptionVgConflict(volumeGroupName, devicePath)
+	if err != nil {
+		klog.Errorf("Failed to check duplicate VG conflict for PV %v: %v", devicePath, err)
+	}
+	if hasConflict {
+		err = recoverPreemptionVgConflict(volumeGroupName, mainLvName, devicePath, staleVgUuid)
+		if err != nil {
+			return "", err
+		}
+	}
+
 	klog.V(4).Infof("Volume group available on node %v ", volumeGroupName)
 	vgExists := checkVgExists(volumeGroupName)
 	if vgExists {
 		// Clean up Volume Group before adding the PD
 		reduceVolumeGroup(volumeGroupName, true)
+		if err := ensureLocalSsdInVolumeGroup(volumeGroupName, raidedLocalSsdPath); err != nil {
+			return mainDevicePath, err
+		}
 	} else {
 		err := createVg(volumeGroupName, raidedLocalSsdPath)
 		if err != nil {
@@ -179,78 +277,40 @@ func setupCaching(devicePath string, req *csi.NodeStageVolumeRequest, nodeId str
 	}
 
 	// Check if the Physical Volume(PV) is part of some other volume group
-	args := []string{
-		"--select",
-		"pv_name=" + devicePath,
-		"-o",
-		"vg_name",
-	}
-	info, err := common.RunCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "pvs", args...)
+	vgNameForPv, _, err := getVgInfoForPv(devicePath)
 	if err != nil {
-		klog.Errorf("errored while checking physical volume details %v: %s", err, info)
-		// On error info contains the error message which we cannot use for further steps
-		info = nil
+		return "", err
 	}
-
-	infoString := strings.TrimSpace(strings.ReplaceAll(string(info), "\n", " "))
-	infoString = strings.ReplaceAll(infoString, ".", "")
-	infoString = strings.ReplaceAll(infoString, "\"", "")
-	infoSlice := strings.Split(strings.TrimSpace(infoString), " ")
-	vgNameForPv := strings.TrimSpace(infoSlice[(len(infoSlice) - 1)])
 	klog.V(4).Infof("Physical volume is part of Volume group: %v", vgNameForPv)
 	if vgNameForPv == volumeGroupName {
 		klog.V(4).Infof("Physical Volume(PV) already exists in the Volume Group %v", volumeGroupName)
-	} else if vgNameForPv != "VG" && vgNameForPv != "" {
-
-		info, err = common.RunCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgchange", []string{"-an", vgNameForPv}...)
-		if err != nil {
-			klog.Errorf("Errored while deactivating VG %v: err: %v: %s", vgNameForPv, err, info)
+	} else if vgNameForPv != "" {
+		if err := mergeStaleVgIntoHost(vgNameForPv, volumeGroupName, mainLvName); err != nil {
+			return "", err
 		}
-		// CLean up volume group to remove any dangling PV refrences
-		reduceVolumeGroup(vgNameForPv, false)
-		_, isCached := isCachingSetup(mainLvName)
-		// We will continue to uncache even if it errors to check caching as it is not a terminal issue.
-
-		if isCached {
-			// Uncache LV
-			args = []string{
-				"--uncache",
-				vgNameForPv + "/" + mainLvName,
-				"--force",
-				"-y", // force remove cache without flushing data
-			}
-			info, err = common.RunCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "lvconvert", args...)
-			if err != nil {
-				return "", fmt.Errorf("errored while uncaching main LV. %v: %s", err, info)
-			}
-			// CLean up volume group to remove any dangling PV refrences
-			reduceVolumeGroup(vgNameForPv, false)
-		}
-		info, err = common.RunCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgmerge", []string{volumeGroupName, vgNameForPv}...)
-		if err != nil {
-			return "", fmt.Errorf("Errored while merging the PV Volume group %s into %s %v: %s", vgNameForPv, volumeGroupName, err, info)
-		}
-
 	} else {
-		info, err := common.RunCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgextend", []string{volumeGroupName, devicePath}...)
+		info, err := runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgextend", []string{"--autobackup", "n", volumeGroupName, devicePath}...)
 		if err != nil {
 			return "", fmt.Errorf("Errored while extending Volume group to add PV %v, error: %v: %s", devicePath, err, info)
 		}
 	}
 
 	// Create LV if not already created
-	args = []string{
+	args := []string{
 		"--select",
 		"vg_name=" + volumeGroupName,
 		"-o",
 		"lv_name",
 	}
-	lvList, err := common.RunCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "lvs", args...)
+	var info []byte
+	lvList, err := runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "lvs", args...)
 	if err != nil {
-		return mainDevicePath, fmt.Errorf("Errored while checking logical volume for the device %s %w: %s", devicePath, err, info)
+		return mainDevicePath, fmt.Errorf("Errored while checking logical volume for the device %s %w: %s", devicePath, err, lvList)
 	}
 	if !strings.Contains(string(lvList), mainLvName) {
 		args = []string{
+			"--autobackup",
+			"n",
 			"--yes",
 			"-n",
 			mainLvName,
@@ -259,7 +319,7 @@ func setupCaching(devicePath string, req *csi.NodeStageVolumeRequest, nodeId str
 			volumeGroupName,
 			devicePath,
 		}
-		info, err = common.RunCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "lvcreate", args...)
+		info, err = runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "lvcreate", args...)
 		if err != nil {
 			return mainDevicePath, fmt.Errorf("Errored setting up logical volume for the volume %s %w: %s", devicePath, err, info)
 		}
@@ -289,10 +349,21 @@ func setupCaching(devicePath string, req *csi.NodeStageVolumeRequest, nodeId str
 			}
 		}
 		// Check if LV exists
-		info, err = common.RunCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "lvs", args...)
+		args = []string{
+			"--select",
+			"vg_name=" + volumeGroupName,
+			"-o",
+			"lv_name",
+		}
+		info, err := runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "lvs", args...)
+		if err != nil {
+			return mainDevicePath, fmt.Errorf("Errored while checking logical volume list %w", err)
+		}
 		lvExists := strings.Contains(string(info), cacheLvName)
 		if !lvExists {
 			args = []string{
+				"--autobackup",
+				"n",
 				"--yes",
 				"-n",
 				cacheLvName,
@@ -302,7 +373,7 @@ func setupCaching(devicePath string, req *csi.NodeStageVolumeRequest, nodeId str
 				volumeGroupName,
 				raidedLocalSsdPath,
 			}
-			info, err = common.RunCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "lvcreate", args...)
+			info, err = runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "lvcreate", args...)
 			if err != nil {
 				if strings.Contains(err.Error(), "insufficient free space") {
 					return mainDevicePath, status.Error(codes.InvalidArgument, fmt.Sprintf("Error setting up cache: %v", err.Error()))
@@ -318,7 +389,7 @@ func setupCaching(devicePath string, req *csi.NodeStageVolumeRequest, nodeId str
 			"--cachevol",
 			cacheLvName,
 			"--zero",
-			"y",
+			"n",
 			"--cachemode",
 			req.GetPublishContext()[constants.ContextDataCacheMode],
 			volumeGroupName + "/" + mainLvName,
@@ -326,20 +397,147 @@ func setupCaching(devicePath string, req *csi.NodeStageVolumeRequest, nodeId str
 			chunkSize,
 			"--force",
 			"-y",
+			"--config",
+			lvmNoBackupConfig,
 		}
-		info, err = common.RunCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "lvconvert", args...)
+		info, err = runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "lvconvert", args...)
 		if err != nil {
 			return mainDevicePath, fmt.Errorf("Errored while setting up caching for volume %s %w: %s", devicePath, err, info)
 		}
 	}
 
 	// activate all the LVs in the Volume group
-	info, err = common.RunCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgchange", []string{"-ay", volumeGroupName}...)
+	info, err = runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgchange", []string{"-ay", "--autobackup", "n", volumeGroupName}...)
 	if err != nil {
 		// The logical volumes would not be accessible if the group is not activated
 		return mainDevicePath, fmt.Errorf("Failed to activate volume group %v %v:%s", volumeGroupName, err, info)
 	}
 	return mainDevicePath, nil
+}
+
+// detectPreemptionVgConflict checks if a stale duplicate Volume Group name conflict exists on the GCE PD.
+// A conflict occurs when a worker node is preempted and replaced: the GCE PD retains the old VG metadata/name,
+// which matches the new VG name initialized on the replacement node's local SSDs, but has a different VG UUID.
+// Returns true, the stale VG UUID, and nil if a conflict is detected; false, "", and nil/error otherwise.
+func detectPreemptionVgConflict(volumeGroupName, devicePath string) (bool, string, error) {
+	vgNameForPv, vgUuidForPv, err := getVgInfoForPv(devicePath)
+	if err != nil {
+		return false, "", err
+	}
+	if vgNameForPv != volumeGroupName || vgUuidForPv == "" {
+		klog.V(4).Infof("No duplicate VG name conflict detected for %s on PV %s", volumeGroupName, devicePath)
+		return false, "", nil
+	}
+
+	// Get the active VG UUID on the host (excluding the GCE PD itself) to distinguish
+	// same-node reattachments of an already-staged volume from true conflicts.
+	activeVgUuid, activeVgErr := getVgUuid(volumeGroupName, devicePath)
+	if activeVgErr != nil {
+		klog.V(4).Infof("Failed to get active VG UUID for %s (it might not exist yet): %v. Proceeding with duplicate VG recovery.", volumeGroupName, activeVgErr)
+	}
+	if activeVgUuid == vgUuidForPv {
+		klog.Infof("No duplicate VG conflict: GCE PD's VG UUID %s matches the active host VG UUID. Skipping recovery.", vgUuidForPv)
+		return false, "", nil
+	}
+
+	return true, vgUuidForPv, nil
+}
+
+// recoverPreemptionVgConflict resolves the duplicate Volume Group name conflict on the GCE PD.
+// It isolates LVM commands to the GCE PD using a device filter, deactivates the stale VG,
+// dissociates the cache pool, prunes missing PV references, renames the stale VG, and
+// regenerates its UUID to completely break the conflict.
+func recoverPreemptionVgConflict(volumeGroupName, mainLvName, devicePath, staleVgUuid string) error {
+	klog.Infof("Resolving duplicate VG name conflict for %s using stale VG UUID %s", volumeGroupName, staleVgUuid)
+	configFilter := fmt.Sprintf("devices { filter = [ \"a|%s|\", \"r|.*|\" ] }", devicePath)
+
+	// Step 1: Deactivate the stale VG first under the device filter.
+	// If the GCE PD was automatically activated upon attachment, LVM will reject metadata edits
+	// because the logical volumes are "open" or "in use" (kernel-active). Deactivating them takes them offline safely.
+	klog.Infof("Step 1: Deactivating stale VG %s using device filter", volumeGroupName)
+	if err := deactivateVolumeGroup(volumeGroupName, configFilter); err != nil {
+		klog.Warningf("Failed to deactivate stale VG %s: %v. Attempting to proceed with recovery.", volumeGroupName, err)
+	}
+
+	// Step 2: Cleanly decouple (uncache) the caching layout first, BEFORE running vgreduce.
+	// WARNING: If we run vgreduce --removemissing first on a partial cached LV (missing local SSD),
+	// LVM will forcefully destroy/delete the entire logical volume, resulting in complete data loss!
+	// Dissociating the cache first preserves the origin volume (and user data) intact on the GCE PD.
+	isCached, err := isLvCachedOnDevice(volumeGroupName, mainLvName, devicePath)
+	if err != nil {
+		klog.Errorf("Failed to check if stale volume %s/%s is cached: %v", volumeGroupName, mainLvName, err)
+	}
+	if isCached {
+		klog.Infof("Step 2: Dissociating (uncaching) stale volume %s/%s using device filter to preserve data", volumeGroupName, mainLvName)
+		if err := uncacheLogicalVolume(volumeGroupName, mainLvName, configFilter); err != nil {
+			return fmt.Errorf("failed to uncache stale volume %s/%s during preemption recovery: %w", volumeGroupName, mainLvName, err)
+		}
+	} else {
+		klog.Infof("Stale volume %s/%s is not cached, skipping uncache step during preemption recovery", volumeGroupName, mainLvName)
+	}
+
+	// Step 3: Clean up missing PVs on the stale VG using the device filter.
+	// Since the cache has been dissociated, this safely removes the missing local SSD references from the VG metadata.
+	klog.Infof("Step 3: Cleaning up missing PVs on duplicate VG %s using device filter", volumeGroupName)
+	if err := reduceStaleVolumeGroup(volumeGroupName, configFilter); err != nil {
+		return fmt.Errorf("failed to reduce stale VG %s during preemption recovery: %w", volumeGroupName, err)
+	}
+
+	// Compute unique temporary name for the stale VG.
+	shortUuid := staleVgUuid
+	if len(shortUuid) > 8 {
+		shortUuid = shortUuid[:8]
+	}
+	tempVgName := fmt.Sprintf("csi-vg-stale-%s", shortUuid)
+
+	// Step 4: Rename the stale VG using the device filter to resolve the duplicate name conflict.
+	klog.Infof("Step 4: Renaming stale VG %s to %s using device filter", volumeGroupName, tempVgName)
+	if err := renameVolumeGroup(volumeGroupName, tempVgName, configFilter); err != nil {
+		return fmt.Errorf("failed to rename stale VG %s to %s during preemption recovery: %w", volumeGroupName, tempVgName, err)
+	}
+
+	// Step 5: Regenerate the UUID of the renamed VG to break the duplicate VGID conflict.
+	klog.Infof("Step 5: Regenerating UUID for stale VG %s to resolve duplicate VGID conflict", tempVgName)
+	if err := regenerateVolumeGroupUuid(tempVgName, configFilter); err != nil {
+		klog.Warningf("Failed to regenerate UUID for stale VG %s: %v. Continuing recovery.", tempVgName, err)
+	}
+
+	return nil
+}
+
+// deactivateVolumeGroup deactivates the Volume Group under the specified device filter to release kernel locks.
+func deactivateVolumeGroup(vgName, configFilter string) error {
+	deactivateArgs := []string{"-an", "--autobackup", "n", vgName, "--config", configFilter}
+	_, err := runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgchange", deactivateArgs...)
+	return err
+}
+
+// uncacheLogicalVolume dissociates (uncaches) the cache pool from the logical volume under the specified device filter.
+func uncacheLogicalVolume(vgName, lvName, configFilter string) error {
+	uncacheArgs := []string{"--uncache", vgName + "/" + lvName, "--force", "-y", "--config", withNoBackupConfig(configFilter)}
+	_, err := runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "lvconvert", uncacheArgs...)
+	return err
+}
+
+// reduceStaleVolumeGroup prunes missing physical volumes (references to local SSDs) from the VG metadata under the specified device filter.
+func reduceStaleVolumeGroup(vgName, configFilter string) error {
+	reduceArgs := []string{"--removemissing", "--autobackup", "n", vgName, "--force", "--config", configFilter}
+	_, err := runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgreduce", reduceArgs...)
+	return err
+}
+
+// renameVolumeGroup renames the Volume Group under the specified device filter to resolve the duplicate naming conflict.
+func renameVolumeGroup(oldName, newName, configFilter string) error {
+	renameArgs := []string{"--autobackup", "n", oldName, newName, "--config", configFilter}
+	_, err := runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgrename", renameArgs...)
+	return err
+}
+
+// regenerateVolumeGroupUuid regenerates the Volume Group UUID under the specified device filter to resolve the duplicate VGID conflict.
+func regenerateVolumeGroupUuid(vgName, configFilter string) error {
+	vgchangeArgs := []string{"-u", "--autobackup", "n", vgName, "--config", configFilter}
+	_, err := runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgchange", vgchangeArgs...)
+	return err
 }
 
 func ValidateDataCacheConfig(dataCacheMode string, dataCacheSize string, ctx context.Context) error {
@@ -466,8 +664,14 @@ func FetchLSSDsWihtEmptyMountPoint() ([]string, error) {
 }
 
 func checkVgExists(volumeGroupName string) bool {
-	args := []string{}
-	info, err := common.RunCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgscan", args...)
+	// vgscan does not support --autobackup, and by default calls check_current_backup
+	// on every scanned VG, which would write /etc/lvm/backup and /etc/lvm/archive
+	// entries for temporary VGs (such as csi-vg-unstaged-* or csi-vg-stale-*).
+	args := []string{
+		"--config",
+		lvmNoBackupConfig,
+	}
+	info, err := runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgscan", args...)
 	if err != nil {
 		klog.Errorf("Errored while checking if volume group exists %v: %s", err, info)
 		return false
@@ -487,34 +691,61 @@ func cleanupCache(volumeId string, nodeId string) error {
 	}
 	reduceVolumeGroup(volumeGroupName, true)
 	mainLvName := getLvName(mainLvSuffix, volumeId)
-	if !checkLvExists(mainLvName) {
+	if !checkLvExists(volumeGroupName + "/" + mainLvName) {
 		klog.V(4).Infof("Logical volume %s not found, assuming caching wasn't setup for the PVC %s or is cleaned up", mainLvName, volumeId)
 		// If logical volume doesn't exist then there's nothing to uncache
 		return nil
 	}
 	args := []string{
 		"-an",
+		"--autobackup",
+		"n",
 		"/dev/" + volumeGroupName + "/" + mainLvName,
 	}
-	info, err := common.RunCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "lvchange", args...)
+	info, err := runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "lvchange", args...)
 	if err != nil {
 		return fmt.Errorf("Failed to deactivate volume for uncaching %s %v: %s", volumeId, err, info)
 	}
-	args = []string{
-		"--uncache",
-		volumeGroupName + "/" + mainLvName,
-		"-y",
+	if cacheErr, isCached := isCachingSetup(mainLvName); cacheErr != nil || isCached {
+		args = []string{
+			"--uncache",
+			volumeGroupName + "/" + mainLvName,
+			"-y",
+			"--config",
+			lvmNoBackupConfig,
+		}
+		info, err = runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "lvconvert", args...)
+		if err != nil {
+			return fmt.Errorf("Failed to uncache volume %s %w: %s", volumeId, err, info)
+		}
 	}
-	info, err = common.RunCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "lvconvert", args...)
+	// Split the uncached GCE PD PV and its logical volume out of the node's shared
+	// volume group into a per-volume unstaged VG before the disk is detached.
+	// Otherwise, detaching the disk leaves the node VG missing a PV, causing
+	// watchDiskDetaches (`vgreduce --removemissing --force` and `vgck --updatemetadata`)
+	// to delete the LV from the node VG and wipe the PV's metadata area on same-node
+	// re-attachment. With its own unstaged VG, re-attachment on either the same node
+	// or a different node merges the existing VG/LV back into the host VG via vgmerge
+	// without re-creating or wiping the LV.
+	unstagedVgName := getUnstagedVolumeGroupName(volumeId)
+	args = []string{
+		"--autobackup",
+		"n",
+		"-n",
+		mainLvName,
+		volumeGroupName,
+		unstagedVgName,
+	}
+	info, err = runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgsplit", args...)
 	if err != nil {
-		return fmt.Errorf("Failed to uncache volume %s %w: %s", volumeId, err, info)
+		return fmt.Errorf("Failed to split volume %s from volume group %s into %s %w: %s", volumeId, volumeGroupName, unstagedVgName, err, info)
 	}
 	return nil
 }
 
 func checkLvExists(lvName string) bool {
 	args := []string{}
-	info, err := common.RunCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "lvscan", args...)
+	info, err := runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "lvscan", args...)
 	if err != nil {
 		klog.Errorf("Errored while checking if logical volume exists for %s %v: %s", lvName, err, info)
 		return false
@@ -530,6 +761,166 @@ func getVolumeGroupName(nodePath string) string {
 	return fmt.Sprintf("csi-vg-%s", nodeHash)
 }
 
+func getUnstagedVolumeGroupName(volumeId string) string {
+	volSlice := strings.Split(volumeId, "/")
+	volName := volSlice[len(volSlice)-1]
+	volHash := common.ShortString(volName)
+	return fmt.Sprintf("csi-vg-unstaged-%s", volHash)
+}
+
+// getVgInfoForPv queries LVM metadata for the physical volume (PV) path under a device-specific filter.
+// It returns the associated Volume Group (VG) name, VG UUID, and any error.
+func getVgInfoForPv(pvPath string) (string, string, error) {
+	resolvedPvPath, err := filepath.EvalSymlinks(pvPath)
+	if err != nil {
+		resolvedPvPath = pvPath // Fallback
+	}
+
+	configFilter := fmt.Sprintf("devices { filter = [ \"a|%s|\", \"r|.*|\" ] }", resolvedPvPath)
+	args := []string{
+		"--noheadings",
+		"-o",
+		"vg_name,vg_uuid,pv_name",
+		"--config",
+		configFilter,
+	}
+	info, err := runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "pvs", args...)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to run pvs: %w", err)
+	}
+	vgName, vgUuid := parsePvsVgInfo(string(info), resolvedPvPath)
+	return vgName, vgUuid, nil
+}
+
+// parsePvsVgInfo extracts the (vg_name, vg_uuid) pair for resolvedPvPath from
+// the combined stdout/stderr output of `pvs --noheadings -o vg_name,vg_uuid,pv_name`.
+//
+// Because common.RunCommand uses CombinedOutput, stderr warning lines such as:
+//   - "WARNING: PV /dev/sdb is marked in use but no VG was found using it."
+//   - "WARNING: PV /dev/sdb in VG csi-vg-... is using an old PV header, modify the VG to update."
+//   - "WARNING: VG csi-vg-... is missing PV ... (last written to [unknown])."
+//
+// are mixed into the output. In "WARNING: PV <dev> ..." lines, fields[2] is the
+// PV device path and fields[0] is "WARNING:", so a `len(fields) >= 3` check
+// matching fields[2] against the PV path would extract "WARNING:" as the VG name.
+//
+// A valid `pvs --noheadings -o vg_name,vg_uuid,pv_name` row for a PV has either:
+//   - 1 field (pv_name) when the PV does not belong to any VG (vg_name and vg_uuid are empty), or
+//   - 3 fields (vg_name, vg_uuid, pv_name) where vg_name and vg_uuid only contain valid LVM name characters.
+func parsePvsVgInfo(output, resolvedPvPath string) (string, string) {
+	lines := strings.Split(output, "\n")
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "WARNING:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		switch len(fields) {
+		case 1:
+			resolvedFieldName, err := filepath.EvalSymlinks(fields[0])
+			if err != nil {
+				resolvedFieldName = fields[0]
+			}
+			if resolvedFieldName == resolvedPvPath {
+				return "", ""
+			}
+		case 3:
+			resolvedFieldName, err := filepath.EvalSymlinks(fields[2])
+			if err != nil {
+				resolvedFieldName = fields[2]
+			}
+			if resolvedFieldName != resolvedPvPath {
+				continue
+			}
+			vgName := fields[0]
+			vgUuid := fields[1]
+			if vgName == "-" {
+				vgName = ""
+			}
+			if vgUuid == "-" {
+				vgUuid = ""
+			}
+			if vgName != "" && !isValidVGName(vgName) {
+				continue
+			}
+			if vgUuid != "" && !isValidVGName(vgUuid) {
+				continue
+			}
+			return vgName, vgUuid
+		}
+	}
+	return "", ""
+}
+
+// isLvCachedOnDevice checks if the logical volume (LV) in the volume group (VG) is cached.
+// It queries LVM using 'lvs' with a custom field selection, returning true if the volume
+// is associated with a cache pool ('csi-fast'), and false otherwise.
+func isLvCachedOnDevice(vgName, lvName, pvPath string) (bool, error) {
+	resolvedPvPath, err := filepath.EvalSymlinks(pvPath)
+	if err != nil {
+		resolvedPvPath = pvPath
+	}
+
+	configFilter := fmt.Sprintf("devices { filter = [ \"a|%s|\", \"r|.*|\" ] }", resolvedPvPath)
+	args := []string{
+		"--noheadings",
+		"--select", "lv_name=" + lvName + " && vg_name=" + vgName,
+		"-o", "pool_lv",
+		"--config", configFilter,
+	}
+	output, err := runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "lvs", args...)
+	if err != nil {
+		// If lvs exits with a warning/error (which it always does when a PV is missing),
+		// we still want to parse the output. If the VG/LV genuinely doesn't exist,
+		// the output will be empty and we will correctly return false.
+		klog.V(4).Infof("lvs returned warning/error while checking cache on %s: %v. Parsing output anyway.", pvPath, err)
+	}
+	return strings.Contains(string(output), "csi-fast"), nil
+}
+
+// mergeStaleVgIntoHost deactivates, uncaches, and reduces a stale Volume Group on the GCE PD,
+// and merges its physical volume into the host's active Volume Group pool.
+// Encapsulates stale VG merging logic.
+func mergeStaleVgIntoHost(vgNameForPv, volumeGroupName, mainLvName string) error {
+	klog.Infof("Stale VG %s found on GCE PD. Activating it first to perform cleanup.", vgNameForPv)
+	// Ensure the stale VG is active so we can modify its metadata (Comment: Activate stale VG for cleanup)
+	_, err := runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgchange", []string{"-ay", "--autobackup", "n", vgNameForPv}...)
+	if err != nil {
+		klog.Errorf("Errored while activating stale VG %v: err: %v", vgNameForPv, err)
+	}
+
+	_, isCached := isCachingSetup(mainLvName)
+	if isCached {
+		klog.Infof("Stale volume %s/%s is cached. Dissociating (uncaching) cache pool to preserve data.", vgNameForPv, mainLvName)
+		args := []string{
+			"--uncache",
+			vgNameForPv + "/" + mainLvName,
+			"--force",
+			"-y", // force remove cache without flushing data
+			"--config",
+			lvmNoBackupConfig,
+		}
+		_, err = runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "lvconvert", args...)
+		if err != nil {
+			return fmt.Errorf("errored while uncaching main LV: %w", err)
+		}
+	}
+
+	// Clean up the stale Volume Group to remove the missing local SSD PV references while it is active
+	reduceVolumeGroup(vgNameForPv, true)
+
+	// Deactivate ONLY the source VG to release its locks before running vgmerge (Comment: Release locks on source VG only)
+	klog.Infof("Deactivating source VG %s to release locks before merging...", vgNameForPv)
+	_, _ = runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgchange", []string{"-an", "--autobackup", "n", vgNameForPv}...)
+
+	// Merge the GCE PD's VG into the host's VG (destination VG remains active/in-use!)
+	_, err = runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgmerge", []string{"--autobackup", "n", volumeGroupName, vgNameForPv}...)
+	if err != nil {
+		return fmt.Errorf("Errored while merging the PV Volume group %s into %s %w", vgNameForPv, volumeGroupName, err)
+	}
+	return nil
+}
+
 func getLvName(suffix string, volumeId string) string {
 	pvcNameStringSlice := strings.Split(volumeId, "/")
 	pvcName := pvcNameStringSlice[len(pvcNameStringSlice)-1]
@@ -538,22 +929,44 @@ func getLvName(suffix string, volumeId string) string {
 
 func createVg(volumeGroupName string, raidedLocalSsds string) error {
 	args := []string{
+		"--autobackup",
+		"n",
 		"--zero",
 		"y",
 		volumeGroupName,
 		raidedLocalSsds,
 		"-v",
 	}
-	info, err := common.RunCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgcreate", args...)
+	info, err := runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgcreate", args...)
 	if err != nil {
 		return fmt.Errorf("Volume group creation failed %w: %s", err, info)
 	}
 	klog.V(4).Infof("Volume group creation succeeded for %v", volumeGroupName)
 
-	args = []string{}
-	info, err = common.RunCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgscan", args...)
+	args = []string{
+		"--config",
+		lvmNoBackupConfig,
+	}
+	info, err = runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgscan", args...)
 	if err != nil {
 		klog.Errorf("Failed to scan for volume group post creation, continuing: %v: %s", err, info)
+	}
+	return nil
+}
+
+// ensureLocalSsdInVolumeGroup checks if the local SSD cache physical volume is registered
+// in the host Volume Group, and extends the VG to add it back if it is missing (e.g. after a node preemption reset).
+func ensureLocalSsdInVolumeGroup(volumeGroupName, raidedLocalSsdPath string) error {
+	ssdVgName, _, err := getVgInfoForPv(raidedLocalSsdPath)
+	if err != nil {
+		klog.Warningf("Local SSD PV %s is not registered in LVM (it might have been wiped): %v. Re-adding it to Volume Group %s.", raidedLocalSsdPath, err, volumeGroupName)
+	}
+	if ssdVgName != volumeGroupName {
+		klog.Infof("Extending Volume Group %s to include local SSD cache PV %s", volumeGroupName, raidedLocalSsdPath)
+		info, err := runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgextend", []string{"--autobackup", "n", volumeGroupName, raidedLocalSsdPath}...)
+		if err != nil {
+			return fmt.Errorf("failed to extend VG %s with local SSD PV %s: %w (output: %s)", volumeGroupName, raidedLocalSsdPath, err, string(info))
+		}
 	}
 	return nil
 }
@@ -564,12 +977,14 @@ func reduceVolumeGroup(volumeGroupName string, force bool) {
 	}
 	args := []string{
 		"--removemissing",
+		"--autobackup",
+		"n",
 		volumeGroupName,
 	}
 	if force {
 		args = append(args, "--force")
 	}
-	info, err := common.RunCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgreduce", args...)
+	info, err := runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgreduce", args...)
 	if err != nil {
 		klog.Errorf("Errored while cleaning up volume group %v: %s", err, info)
 	}
@@ -634,12 +1049,12 @@ func isCachingSetup(mainLvName string) (error, bool) {
 		"-o",
 		"pool_lv",
 	}
-	poolName, err := common.RunCommand("" /* pipedCmd */, nil /* pipeCmdArg */, "lvs", args...)
-	if err != nil {
-		return fmt.Errorf("Failed to check if caching is setup %w", err), false
-	}
+	poolName, err := runCommand("" /* pipedCmd */, nil /* pipeCmdArg */, "lvs", args...)
 	if strings.Contains(string(poolName), "csi-fast") {
 		return nil, true
+	}
+	if err != nil {
+		return fmt.Errorf("Failed to check if caching is setup %w", err), false
 	}
 	return nil, false
 }
@@ -724,15 +1139,32 @@ func watchDiskDetaches(ctx context.Context, watcher *fsnotify.Watcher, nodeName 
 		case <-watcher.Events:
 			// In case of an event i.e. creation or deletion of any new PV, we update the VG metadata.
 			// This might include some non-LVM changes, no harm in updating metadata multiple times.
+			// Only update/reduce when the host's RAIDed Local SSD belongs to the node VG;
+			// otherwise (e.g. if the Local SSD VG has not been created yet and a preempted PD
+			// carrying a stale VG with the same name is attached), running vgreduce --removemissing
+			// would operate on the PD's stale VG and destroy its cached LV before preemption recovery.
+			vgName := getVolumeGroupName(nodeName)
+			raidedLocalSsdPath, err := fetchRAIDedLocalSsdPath()
+			if err != nil {
+				klog.V(4).Infof("Skipping VG metadata update for %s: failed to fetch RAIDed local SSD path: %v", vgName, err)
+				continue
+			}
+			ssdVgName, _, err := getVgInfoForPv(raidedLocalSsdPath)
+			if err != nil || ssdVgName != vgName {
+				klog.V(4).Infof("Skipping VG metadata update for %s: local SSD %s belongs to VG %q (err: %v)", vgName, raidedLocalSsdPath, ssdVgName, err)
+				continue
+			}
 			args := []string{
 				"--updatemetadata",
-				getVolumeGroupName(nodeName),
+				vgName,
+				"--config",
+				lvmNoBackupConfig,
 			}
-			_, err := common.RunCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgck", args...)
+			_, err = runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgck", args...)
 			if err != nil {
 				klog.Errorf("Error updating volume group's metadata: %v", err)
 			}
-			reduceVolumeGroup(getVolumeGroupName(nodeName), true)
+			reduceVolumeGroup(vgName, true)
 		}
 	}
 }
@@ -745,7 +1177,7 @@ func validateRaidedLSSDinVG(vgName string, lssdPath string) error {
 		"--select",
 		"vg_name=" + vgName,
 	}
-	info, err := common.RunCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "pvs", args...)
+	info, err := runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "pvs", args...)
 	if err != nil {
 		return fmt.Errorf("errored while checking physical volume details %v: %s", err, info)
 		// On error info contains the error message which we cannot use for further steps
@@ -758,7 +1190,7 @@ func validateRaidedLSSDinVG(vgName string, lssdPath string) error {
 }
 
 func addRaidedLSSDToVg(vgName, lssdPath string) error {
-	info, err := common.RunCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgextend", []string{vgName, lssdPath}...)
+	info, err := runCommand("" /* pipedCmd */, nil /* pipedCmdArg */, "vgextend", []string{"--autobackup", "n", vgName, lssdPath}...)
 	if err != nil {
 		return fmt.Errorf("errored while extending VGs %v: %s", err, info)
 	}
@@ -772,7 +1204,7 @@ func fetchPvSizeGiB() (string, error) {
 		"--units=b",
 	}
 	// RAIDed device is always registered with its /dev/md127 equivalent in VG so cannot check it directly based on the RAIDed LSSD path which could be /dev/md/csi-driver-data-cache
-	info, err := common.RunCommand("grep" /* pipedCmd */, []string{"/dev/md"} /* pipedCmdArg */, "pvs", args...)
+	info, err := runCommand("grep" /* pipedCmd */, []string{"/dev/md"} /* pipedCmdArg */, "pvs", args...)
 	if err != nil {
 		return "", fmt.Errorf("errored while fetching PV size %v: %s", err, info)
 	}
@@ -806,4 +1238,16 @@ func fetchNumberGiB(infoSlice []string) (string, error) {
 		return "", fmt.Errorf("Error while fetching PV size for cache %v", err)
 	}
 	return strconv.FormatInt(int64(math.Ceil(pvSizeInt/GiB)), 10) + "GiB", nil
+}
+
+func isValidVGName(name string) bool {
+	if len(name) == 0 {
+		return false
+	}
+	for _, r := range name {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-' || r == '+') {
+			return false
+		}
+	}
+	return true
 }
