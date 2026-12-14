@@ -566,6 +566,16 @@
                 "Decrypt"
               ]
             },
+            "DeleteCryptoKey": {
+              "methods": [
+                "DeleteCryptoKey"
+              ]
+            },
+            "DeleteCryptoKeyVersion": {
+              "methods": [
+                "DeleteCryptoKeyVersion"
+              ]
+            },
             "DestroyCryptoKeyVersion": {
               "methods": [
                 "DestroyCryptoKeyVersion"
@@ -574,6 +584,11 @@
             "Encrypt": {
               "methods": [
                 "Encrypt"
+              ]
+            },
+            "ExportTrustedKeyWrappedCryptoKeyVersion": {
+              "methods": [
+                "ExportTrustedKeyWrappedCryptoKeyVersion"
               ]
             },
             "GenerateRandomBytes": {
@@ -621,9 +636,19 @@
                 "GetPublicKey"
               ]
             },
+            "GetRetiredResource": {
+              "methods": [
+                "GetRetiredResource"
+              ]
+            },
             "ImportCryptoKeyVersion": {
               "methods": [
                 "ImportCryptoKeyVersion"
+              ]
+            },
+            "ImportTrustedKeyWrappedCryptoKeyVersion": {
+              "methods": [
+                "ImportTrustedKeyWrappedCryptoKeyVersion"
               ]
             },
             "ListCryptoKeyVersions": {
@@ -649,6 +674,11 @@
             "ListLocations": {
               "methods": [
                 "ListLocations"
+              ]
+            },
+            "ListRetiredResources": {
+              "methods": [
+                "ListRetiredResources"
               ]
             },
             "MacSign": {
@@ -746,6 +776,16 @@
                 "Decrypt"
               ]
             },
+            "DeleteCryptoKey": {
+              "methods": [
+                "DeleteCryptoKey"
+              ]
+            },
+            "DeleteCryptoKeyVersion": {
+              "methods": [
+                "DeleteCryptoKeyVersion"
+              ]
+            },
             "DestroyCryptoKeyVersion": {
               "methods": [
                 "DestroyCryptoKeyVersion"
@@ -754,6 +794,11 @@
             "Encrypt": {
               "methods": [
                 "Encrypt"
+              ]
+            },
+            "ExportTrustedKeyWrappedCryptoKeyVersion": {
+              "methods": [
+                "ExportTrustedKeyWrappedCryptoKeyVersion"
               ]
             },
             "GenerateRandomBytes": {
@@ -801,9 +846,19 @@
                 "GetPublicKey"
               ]
             },
+            "GetRetiredResource": {
+              "methods": [
+                "GetRetiredResource"
+              ]
+            },
             "ImportCryptoKeyVersion": {
               "methods": [
                 "ImportCryptoKeyVersion"
+              ]
+            },
+            "ImportTrustedKeyWrappedCryptoKeyVersion": {
+              "methods": [
+                "ImportTrustedKeyWrappedCryptoKeyVersion"
               ]
             },
             "ListCryptoKeyVersions": {
@@ -829,6 +884,11 @@
             "ListLocations": {
               "methods": [
                 "ListLocations"
+              ]
+            },
+            "ListRetiredResources": {
+              "methods": [
+                "ListRetiredResources"
               ]
             },
             "MacSign": {
