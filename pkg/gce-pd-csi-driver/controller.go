@@ -665,12 +665,17 @@ func (gceCS *GCEControllerServer) updateAccessModeIfNecessary(ctx context.Contex
 
 func (gceCS *GCEControllerServer) updateVolumePublishStatusLabel(ctx context.Context, project string, volKey *meta.Key, disk *gce.CloudDisk, status string) error {
 	labels := disk.GetLabels()
-	if labels == nil {
-		labels = make(map[string]string)
+	if labels == nil || labels[constants.VolumePublishStatus] != constants.ProvisioningStatus {
+		return nil
 	}
-	labels[constants.VolumePublishStatus] = status
 
-	if err := gceCS.CloudProvider.SetDiskLabels(ctx, project, volKey, disk, labels); err != nil {
+	updatedLabels := make(map[string]string, len(labels))
+	for k, v := range labels {
+		updatedLabels[k] = v
+	}
+	updatedLabels[constants.VolumePublishStatus] = status
+
+	if err := gceCS.CloudProvider.SetDiskLabelsAsync(ctx, project, volKey, disk, updatedLabels); err != nil {
 		return fmt.Errorf("failed to set labels on disk %v: %w", volKey, err)
 	}
 
@@ -2926,12 +2931,6 @@ func (gceCS *GCEControllerServer) executeControllerPublishVolume(ctx context.Con
 		return nil, status.Errorf(codes.Internal, "error getting device name: %v", err.Error()), disk
 	}
 
-	if gceCS.enableGCEDiskStatus {
-		if err := gceCS.updateVolumePublishStatusLabel(ctx, project, volKey, disk, constants.AttachedStatus); err != nil {
-			klog.Warningf("Failed to update VolumePublishStatus label for disk %v: %v", volKey, err)
-		}
-	}
-
 	attached, err := diskIsAttachedAndCompatible(deviceName, instance, volumeCapability, readWrite)
 	if err != nil {
 		return nil, status.Errorf(codes.AlreadyExists, "Disk %v already published to node %v but incompatible: %v", volKey.Name, nodeID, err.Error()), disk
@@ -2940,6 +2939,11 @@ func (gceCS *GCEControllerServer) executeControllerPublishVolume(ctx context.Con
 		// Volume is attached to node. Success!
 		klog.V(4).Infof("ControllerPublishVolume succeeded for disk %v to instance %v, already attached.", volKey, nodeID)
 		return pubVolResp, nil, disk
+	}
+	if gceCS.enableGCEDiskStatus {
+		if err := gceCS.updateVolumePublishStatusLabel(ctx, project, volKey, disk, constants.AttachedStatus); err != nil {
+			klog.Warningf("Failed to update VolumePublishStatus label for disk %v: %v", volKey, err)
+		}
 	}
 	if err := gceCS.updateAccessModeIfNecessary(ctx, project, volKey, disk, readOnly); err != nil {
 		return nil, common.LoggedError("Failed to update access mode: ", err), disk

@@ -6403,25 +6403,84 @@ func TestControllerPublishVolumeWithGCEDiskStatus(t *testing.T) {
 	testCases := []struct {
 		name                string
 		enableGCEDiskStatus bool
+		initialLabels       map[string]string
+		alreadyAttached     bool
 		want                map[string]string
+		wantSetLabelCalls   int
 	}{
 		{
 			name:                "disk status disabled",
 			enableGCEDiskStatus: false,
-			want:                nil,
+			initialLabels: map[string]string{
+				constants.VolumePublishStatus: constants.ProvisioningStatus,
+			},
+			want: map[string]string{
+				constants.VolumePublishStatus: constants.ProvisioningStatus,
+			},
+			wantSetLabelCalls: 0,
 		},
 		{
-			name:                "disk status enabled",
+			name:                "disk status enabled transitions from provisioning to attaching",
 			enableGCEDiskStatus: true,
+			initialLabels: map[string]string{
+				constants.VolumePublishStatus: constants.ProvisioningStatus,
+			},
 			want: map[string]string{
 				constants.VolumePublishStatus: constants.AttachedStatus,
 			},
+			wantSetLabelCalls: 1,
+		},
+		{
+			name:                "disk status enabled skips disk without provisioning label",
+			enableGCEDiskStatus: true,
+			initialLabels:       nil,
+			want:                nil,
+			wantSetLabelCalls:   0,
+		},
+		{
+			name:                "disk status enabled skips disk already attaching",
+			enableGCEDiskStatus: true,
+			initialLabels: map[string]string{
+				constants.VolumePublishStatus: constants.AttachedStatus,
+			},
+			want: map[string]string{
+				constants.VolumePublishStatus: constants.AttachedStatus,
+			},
+			wantSetLabelCalls: 0,
+		},
+		{
+			name:                "disk status enabled skips disk already provisioned",
+			enableGCEDiskStatus: true,
+			initialLabels: map[string]string{
+				constants.VolumePublishStatus: constants.ProvisionedStatus,
+			},
+			want: map[string]string{
+				constants.VolumePublishStatus: constants.ProvisionedStatus,
+			},
+			wantSetLabelCalls: 0,
+		},
+		{
+			name:                "disk status enabled skips already-attached disk",
+			enableGCEDiskStatus: true,
+			initialLabels: map[string]string{
+				constants.VolumePublishStatus: constants.ProvisioningStatus,
+			},
+			alreadyAttached: true,
+			want: map[string]string{
+				constants.VolumePublishStatus: constants.ProvisioningStatus,
+			},
+			wantSetLabelCalls: 0,
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			seedDisk := createZonalCloudDiskWithZone(name, zone)
+			seedDisk := gce.CloudDiskFromV1(&compute.Disk{
+				Name:     name,
+				SelfLink: fmt.Sprintf("https://www.googleapis.com/compute/v1/projects/project/zones/zone/name/%s", name),
+				Zone:     zone,
+				Labels:   tc.initialLabels,
+			})
 			fcp, err := gce.CreateFakeCloudProvider(project, zone, []*gce.CloudDisk{seedDisk})
 			if err != nil {
 				t.Fatalf("Failed to created fake cloud provider: %v", err)
@@ -6429,6 +6488,14 @@ func TestControllerPublishVolumeWithGCEDiskStatus(t *testing.T) {
 			instance := &compute.Instance{
 				Name: node,
 				Zone: zone,
+			}
+			if tc.alreadyAttached {
+				instance.Disks = []*compute.AttachedDisk{
+					{
+						DeviceName: name,
+						Mode:       "READ_WRITE",
+					},
+				}
 			}
 			fcp.InsertInstance(instance, zone, node)
 
@@ -6450,6 +6517,10 @@ func TestControllerPublishVolumeWithGCEDiskStatus(t *testing.T) {
 			}
 			if _, err := gceDriver.cs.ControllerPublishVolume(context.Background(), req); err != nil {
 				t.Fatalf("Failed to publish volume: %v", err)
+			}
+
+			if fcp.SetDiskLabelsAsyncCalls != tc.wantSetLabelCalls {
+				t.Errorf("Unexpected SetDiskLabelsAsync call count: got %d, want %d", fcp.SetDiskLabelsAsyncCalls, tc.wantSetLabelCalls)
 			}
 
 			disk, err := gceDriver.cs.CloudProvider.GetDisk(context.Background(), project, meta.ZonalKey(name, zone))
