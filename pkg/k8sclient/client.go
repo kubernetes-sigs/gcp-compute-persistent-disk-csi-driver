@@ -55,6 +55,14 @@ func GetNodeWithRetry(ctx context.Context, nodeName string) (*v1.Node, error) {
 	return getNodeWithRetry(ctx, kubeClient, nodeName)
 }
 
+func GetNode(ctx context.Context, nodeName string) (*v1.Node, error) {
+	kubeClient, err := GetClient()
+	if err != nil {
+		return nil, err
+	}
+	return kubeClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+}
+
 func GetStorageClassWithRetry(ctx context.Context, scName string) (*storagev1.StorageClass, error) {
 	kubeClient, err := GetClient()
 	if err != nil {
