@@ -16,16 +16,26 @@ package gceGCEDriver
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"math"
 	"math/rand"
+	"mime"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -50,8 +60,10 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	k8sscheme "k8s.io/client-go/kubernetes/scheme"
 	storagev1client "k8s.io/client-go/kubernetes/typed/storage/v1"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/util/flowcontrol"
 	"k8s.io/klog/v2"
 	clock "k8s.io/utils/clock/testing"
@@ -10232,5 +10244,213 @@ func TestMultiZoneVolumeCreationErrDoesNotContainSecrets(t *testing.T) {
 		if strings.Contains(err.Error(), secret) {
 			t.Errorf("CreateVolume error contains %q: %v", secret, err)
 		}
+	}
+}
+
+func TestControllerPublishVolume_ConversionGuardWithKubeconfig(t *testing.T) {
+	f := flag.CommandLine.Lookup("kubeconfig")
+	if f == nil {
+		t.Fatal("expected --kubeconfig flag to be registered on flag.CommandLine")
+	}
+	origKubeconfig := f.Value.String()
+	t.Cleanup(func() {
+		if err := flag.CommandLine.Set("kubeconfig", origKubeconfig); err != nil {
+			t.Errorf("failed to restore --kubeconfig flag to %q: %v", origKubeconfig, err)
+		}
+	})
+
+	const token = "gke-master-token"
+
+	testCases := []struct {
+		name          string
+		useKubeconfig bool
+		pvAnnotations map[string]string
+		expErrCode    codes.Code
+		expServerHits bool
+	}{
+		{
+			name:          "attaches via --kubeconfig without in-cluster env when no conversion is active",
+			useKubeconfig: true,
+			expErrCode:    codes.OK,
+			expServerHits: true,
+		},
+		{
+			name:          "blocks attach via --kubeconfig when conversion is in progress",
+			useKubeconfig: true,
+			pvAnnotations: map[string]string{
+				constants.DiskTypeConversionOperationKey: "https://www.googleapis.com/compute/alpha/projects/p/zones/z/operations/op-1",
+			},
+			expErrCode:    codes.Unavailable,
+			expServerHits: true,
+		},
+		{
+			name:          "fails closed when neither --kubeconfig nor in-cluster config is present",
+			useKubeconfig: false,
+			expErrCode:    codes.Unavailable,
+			expServerHits: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Simulate a GKE master static pod with no in-cluster ServiceAccount env vars.
+			t.Setenv("KUBECONFIG", "")
+			t.Setenv("KUBERNETES_SERVICE_HOST", "")
+			t.Setenv("KUBERNETES_SERVICE_PORT", "")
+			emptyHome := t.TempDir()
+			t.Setenv("HOME", emptyHome)
+			origHomeFile := clientcmd.RecommendedHomeFile
+			clientcmd.RecommendedHomeFile = filepath.Join(emptyHome, ".kube", "config")
+			t.Cleanup(func() {
+				clientcmd.RecommendedHomeFile = origHomeFile
+			})
+
+			var pvMu sync.Mutex
+			pv := &corev1.PersistentVolume{
+				TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolume"},
+				ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: tc.pvAnnotations},
+				Spec: corev1.PersistentVolumeSpec{
+					PersistentVolumeSource: corev1.PersistentVolumeSource{
+						CSI: &corev1.CSIPersistentVolumeSource{
+							Driver:       driver,
+							VolumeHandle: testVolumeID,
+						},
+					},
+				},
+			}
+
+			var hits atomic.Int32
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				if got := r.Header.Get("Authorization"); got != "Bearer "+token {
+					http.Error(w, fmt.Sprintf("unexpected Authorization header %q", got), http.StatusUnauthorized)
+					return
+				}
+				if r.URL.Path == "/api/v1/persistentvolumes/"+name {
+					w.Header().Set("Content-Type", "application/json")
+					switch r.Method {
+					case http.MethodGet:
+						pvMu.Lock()
+						resp := pv.DeepCopy()
+						pvMu.Unlock()
+						if err := json.NewEncoder(w).Encode(resp); err != nil {
+							http.Error(w, err.Error(), http.StatusInternalServerError)
+						}
+						return
+					case http.MethodPut:
+						body, err := io.ReadAll(r.Body)
+						if err != nil {
+							http.Error(w, err.Error(), http.StatusBadRequest)
+							return
+						}
+						mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+						if err != nil || mediaType == "" {
+							mediaType = runtime.ContentTypeJSON
+						}
+						info, ok := runtime.SerializerInfoForMediaType(k8sscheme.Codecs.SupportedMediaTypes(), mediaType)
+						if !ok {
+							http.Error(w, fmt.Sprintf("unsupported media type %q", mediaType), http.StatusUnsupportedMediaType)
+							return
+						}
+						var updated corev1.PersistentVolume
+						if _, _, err := info.Serializer.Decode(body, nil, &updated); err != nil {
+							http.Error(w, err.Error(), http.StatusBadRequest)
+							return
+						}
+						updated.APIVersion = "v1"
+						updated.Kind = "PersistentVolume"
+						pvMu.Lock()
+						pv = &updated
+						resp := pv.DeepCopy()
+						pvMu.Unlock()
+						if err := json.NewEncoder(w).Encode(resp); err != nil {
+							http.Error(w, err.Error(), http.StatusInternalServerError)
+						}
+						return
+					}
+				}
+				if r.Method == http.MethodPost && r.URL.Path == "/api/v1/namespaces/default/events" {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusCreated)
+					_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Event"}`))
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			defer srv.Close()
+
+			if tc.useKubeconfig {
+				caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+				caData := base64.StdEncoding.EncodeToString(caPEM)
+				kubeconfigPath := filepath.Join(t.TempDir(), "kubeconfig")
+				kubeconfig := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: gke-master
+  cluster:
+    server: %s
+    certificate-authority-data: %s
+contexts:
+- name: gke-master
+  context:
+    cluster: gke-master
+    user: pdcsi-controller
+current-context: gke-master
+users:
+- name: pdcsi-controller
+  user:
+    token: %s
+`, srv.URL, caData, token)
+				if err := os.WriteFile(kubeconfigPath, []byte(kubeconfig), 0600); err != nil {
+					t.Fatalf("failed to write kubeconfig: %v", err)
+				}
+				if err := flag.CommandLine.Set("kubeconfig", kubeconfigPath); err != nil {
+					t.Fatalf("failed to set --kubeconfig: %v", err)
+				}
+			} else {
+				if err := flag.CommandLine.Set("kubeconfig", ""); err != nil {
+					t.Fatalf("failed to clear --kubeconfig: %v", err)
+				}
+			}
+
+			fakeCloudProvider, err := gce.CreateFakeCloudProvider(project, zone, []*gce.CloudDisk{createZonalCloudDisk(name)})
+			if err != nil {
+				t.Fatalf("failed to create fake cloud provider: %v", err)
+			}
+			fakeCloudProvider.InsertInstance(&compute.Instance{Name: node}, zone, node)
+
+			gceDriver := initGCEDriver(t, nil, &GCEControllerServerArgs{EnableDiskTypeConversion: true})
+			gceDriver.cs.CloudProvider = fakeCloudProvider
+			defer gceDriver.cs.WaitForConversionWorkers()
+
+			req := &csi.ControllerPublishVolumeRequest{
+				VolumeId: testVolumeID,
+				NodeId:   testNodeID,
+				VolumeCapability: &csi.VolumeCapability{
+					AccessType: &csi.VolumeCapability_Mount{
+						Mount: &csi.VolumeCapability_MountVolume{},
+					},
+					AccessMode: &csi.VolumeCapability_AccessMode{
+						Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+					},
+				},
+			}
+			_, err, _ = gceDriver.cs.executeControllerPublishVolume(context.Background(), req)
+
+			if tc.expErrCode == codes.OK {
+				if err != nil {
+					t.Fatalf("Expected attach to succeed, got error: %v", err)
+				}
+			} else if status.Code(err) != tc.expErrCode {
+				t.Fatalf("Expected error code %v, got %v (err: %v)", tc.expErrCode, status.Code(err), err)
+			}
+
+			if tc.expServerHits && hits.Load() == 0 {
+				t.Errorf("expected conversion guard to query API server via --kubeconfig, got 0 hits")
+			}
+			if !tc.expServerHits && hits.Load() != 0 {
+				t.Errorf("expected no API server hits, got %d", hits.Load())
+			}
+		})
 	}
 }
