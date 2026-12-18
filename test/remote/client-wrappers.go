@@ -17,15 +17,12 @@ package remote
 import (
 	"context"
 	"fmt"
-	"time"
 
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc"
-	"k8s.io/klog/v2"
+	"google.golang.org/grpc/credentials/insecure"
 	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/common"
 	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/constants"
-
-	"k8s.io/apimachinery/pkg/util/wait"
 )
 
 var (
@@ -75,26 +72,13 @@ func CreateCSIClient(endpoint string) *CsiClient {
 }
 
 func (c *CsiClient) AssertCSIConnection() error {
-	var err error
-
-	if err != nil {
-		return err
-	}
 	if c.conn == nil {
-		var conn *grpc.ClientConn
-		err = wait.Poll(10*time.Second, 3*time.Minute, func() (bool, error) {
-			conn, err = grpc.Dial(
-				c.endpoint,
-				grpc.WithInsecure(),
-			)
-			if err != nil {
-				klog.Warningf("Client failed to dail endpoint %v", c.endpoint)
-				return false, nil
-			}
-			return true, nil
-		})
-		if err != nil || conn == nil {
-			return fmt.Errorf("Failed to get client connection: %v", err.Error())
+		conn, err := grpc.NewClient(
+			c.endpoint,
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+		)
+		if err != nil {
+			return fmt.Errorf("failed to create client connection for %v: %w", c.endpoint, err)
 		}
 		c.conn = conn
 		c.idClient = csipb.NewIdentityClient(conn)
@@ -105,6 +89,9 @@ func (c *CsiClient) AssertCSIConnection() error {
 }
 
 func (c *CsiClient) CloseConn() error {
+	if c.conn == nil {
+		return nil
+	}
 	return c.conn.Close()
 }
 
@@ -278,7 +265,11 @@ func (c *CsiClient) NodeExpandVolume(volumeID, volumePath string, sizeGb int64) 
 }
 
 func (c *CsiClient) NodeGetInfo() (*csipb.NodeGetInfoResponse, error) {
-	resp, err := c.nodeClient.NodeGetInfo(context.Background(), &csipb.NodeGetInfoRequest{})
+	return c.NodeGetInfoWithContext(context.Background())
+}
+
+func (c *CsiClient) NodeGetInfoWithContext(ctx context.Context) (*csipb.NodeGetInfoResponse, error) {
+	resp, err := c.nodeClient.NodeGetInfo(ctx, &csipb.NodeGetInfoRequest{})
 	return resp, err
 }
 

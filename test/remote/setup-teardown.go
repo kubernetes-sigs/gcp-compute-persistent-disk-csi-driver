@@ -17,16 +17,23 @@ limitations under the License.
 package remote
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"k8s.io/apimachinery/pkg/util/uuid"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/klog/v2"
 )
 
 const (
 	LvmCleanupScript = "lvm-cleanup.sh"
+
+	nodeVerifyPollInterval = 2 * time.Second
+	nodeVerifyTimeout      = 2 * time.Minute
+	nodeVerifyRPCTimeout   = 10 * time.Second
 )
 
 // TestContext holds the CSI Client handle to a remotely connected Driver
@@ -112,10 +119,23 @@ func SetupNewDriverAndClient(instance *InstanceInfo, config *ClientConfig) (*Tes
 		return nil, fmt.Errorf("SSH Tunnel pid %v encountered error: %v", sshPID, err.Error())
 	}
 
-	client := CreateCSIClient(fmt.Sprintf("localhost:%s", config.Port))
+	cleanupTunnel := func() {
+		if proc, findErr := os.FindProcess(sshPID); findErr == nil {
+			_ = proc.Kill()
+		}
+	}
+
+	client := CreateCSIClient(fmt.Sprintf("127.0.0.1:%s", config.Port))
 	err = client.AssertCSIConnection()
 	if err != nil {
+		_ = client.CloseConn()
+		cleanupTunnel()
 		return nil, fmt.Errorf("asserting csi connection failed with: %v", err.Error())
+	}
+	if err := verifyNodeConnection(context.Background(), client, instance.GetNodeID(), config.Port, nodeVerifyPollInterval, nodeVerifyTimeout); err != nil {
+		_ = client.CloseConn()
+		cleanupTunnel()
+		return nil, err
 	}
 
 	return &TestContext{
@@ -126,6 +146,36 @@ func SetupNewDriverAndClient(instance *InstanceInfo, config *ClientConfig) (*Tes
 			remoteDriver: driverPID,
 		},
 	}, nil
+}
+
+// verifyNodeConnection waits for the tunneled CSI driver to answer NodeGetInfo
+// and verifies it matches expectedNodeID, failing fast if a port collision
+// routed the client to a different instance.
+func verifyNodeConnection(ctx context.Context, client *CsiClient, expectedNodeID, port string, pollInterval, timeout time.Duration) error {
+	var lastErr error
+	var mismatchErr error
+	err := wait.PollUntilContextTimeout(ctx, pollInterval, timeout, true, func(pollCtx context.Context) (bool, error) {
+		rpcCtx, cancel := context.WithTimeout(pollCtx, nodeVerifyRPCTimeout)
+		defer cancel()
+		resp, err := client.NodeGetInfoWithContext(rpcCtx)
+		if err != nil {
+			lastErr = err
+			klog.V(4).Infof("Waiting for CSI node %q on port %s: %v", expectedNodeID, port, err)
+			return false, nil
+		}
+		if got := resp.GetNodeId(); got != expectedNodeID {
+			mismatchErr = fmt.Errorf("CSI tunnel on port %s connected to node %q, expected %q", port, got, expectedNodeID)
+			return false, mismatchErr
+		}
+		return true, nil
+	})
+	if mismatchErr != nil {
+		return mismatchErr
+	}
+	if err != nil {
+		return fmt.Errorf("CSI driver on node %q (port %s) failed NodeGetInfo check: %w (last error: %v)", expectedNodeID, port, err, lastErr)
+	}
+	return nil
 }
 
 // TeardownDriverAndClient closes the CSI Client connection, closes the SSH tunnel

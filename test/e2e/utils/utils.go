@@ -17,13 +17,14 @@ package utils
 import (
 	"context"
 	"fmt"
-	"math/rand"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/oauth2/google"
@@ -53,7 +54,42 @@ const (
 
 var (
 	boskos, _ = boskosclient.NewClient(os.Getenv("JOB_NAME"), "http://boskos", "", "")
+
+	allocatedPortsMu sync.Mutex
+	allocatedPorts   = map[int]struct{}{}
 )
+
+// allocatePort reserves an ephemeral TCP port that is currently unused on
+// 127.0.0.1 and has not previously been allocated by this process. Holding
+// probe listeners open until a non-duplicate port is found prevents concurrent
+// GCEClientAndDriverSetup calls from colliding on the same SSH tunnel port.
+func allocatePort() (string, error) {
+	allocatedPortsMu.Lock()
+	defer allocatedPortsMu.Unlock()
+
+	var held []net.Listener
+	defer func() {
+		for _, l := range held {
+			_ = l.Close()
+		}
+	}()
+
+	const maxAttempts = 100
+	for range maxAttempts {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return "", fmt.Errorf("failed to allocate local port: %w", err)
+		}
+		held = append(held, l)
+		port := l.Addr().(*net.TCPAddr).Port
+		if _, exists := allocatedPorts[port]; exists {
+			continue
+		}
+		allocatedPorts[port] = struct{}{}
+		return strconv.Itoa(port), nil
+	}
+	return "", fmt.Errorf("failed to find an unused local port after %d attempts", maxAttempts)
+}
 
 type DriverConfig struct {
 	ComputeEndpoint string
@@ -88,14 +124,16 @@ func getPackageRoot() (string, error) {
 }
 
 func GCEClientAndDriverSetup(instance *remote.InstanceInfo, driverConfig DriverConfig) (*remote.TestContext, error) {
-	port := fmt.Sprintf("%v", 1024+rand.Intn(10000))
+	port, err := allocatePort()
+	if err != nil {
+		return nil, err
+	}
 	var pkgPath string
 	goPath, ok := os.LookupEnv("GOPATH")
 	if ok && goPath != "" {
 		klog.Infof("Using GOPATH for package")
 		pkgPath = path.Join(goPath, "src/sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/")
 	} else {
-		var err error
 		if pkgPath, err = getPackageRoot(); err != nil {
 			return nil, err
 		}
@@ -103,7 +141,7 @@ func GCEClientAndDriverSetup(instance *remote.InstanceInfo, driverConfig DriverC
 
 	binPath := path.Join(pkgPath, "bin/gce-pd-csi-driver")
 
-	endpoint := fmt.Sprintf("tcp://localhost:%s", port)
+	endpoint := fmt.Sprintf("tcp://127.0.0.1:%s", port)
 	extra_flags := []string{
 		fmt.Sprintf("--extra-labels=%s=%s", DiskLabelKey, DiskLabelValue),
 		"--max-concurrent-format-and-mount=20", // otherwise the serialization times out the e2e test.
@@ -139,8 +177,7 @@ func GCEClientAndDriverSetup(instance *remote.InstanceInfo, driverConfig DriverC
 		Port:         port,
 	}
 
-	err := os.Setenv("GCE_PD_CSI_STAGING_VERSION", "latest")
-	if err != nil {
+	if err := os.Setenv("GCE_PD_CSI_STAGING_VERSION", "latest"); err != nil {
 		return nil, err
 	}
 
