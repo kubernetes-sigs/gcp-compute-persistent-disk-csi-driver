@@ -278,7 +278,11 @@ func (c *CsiClient) NodeExpandVolume(volumeID, volumePath string, sizeGb int64) 
 }
 
 func (c *CsiClient) NodeGetInfo() (*csipb.NodeGetInfoResponse, error) {
-	resp, err := c.nodeClient.NodeGetInfo(context.Background(), &csipb.NodeGetInfoRequest{})
+	return c.NodeGetInfoWithContext(context.Background())
+}
+
+func (c *CsiClient) NodeGetInfoWithContext(ctx context.Context) (*csipb.NodeGetInfoResponse, error) {
+	resp, err := c.nodeClient.NodeGetInfo(ctx, &csipb.NodeGetInfoRequest{})
 	return resp, err
 }
 

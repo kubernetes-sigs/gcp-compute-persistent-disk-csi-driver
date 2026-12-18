@@ -65,15 +65,25 @@ func (i *InstanceInfo) SSH(cmd ...string) (string, error) {
 	return runSSHCommand("ssh", append([]string{i.GetSSHTarget(), "--", "sudo"}, cmd...)...)
 }
 
+func sshTunnelArgs(localPort, serverPort, target, keyFile string) []string {
+	args := append([]string{}, strings.Split(sshOption, " ")...)
+	args = append(args,
+		"-i", keyFile,
+		"-o", "ExitOnForwardFailure=yes",
+		"-nNT",
+		"-L", fmt.Sprintf("127.0.0.1:%s:127.0.0.1:%s", localPort, serverPort),
+		target,
+	)
+	return args
+}
+
 func (i *InstanceInfo) CreateSSHTunnel(localPort, serverPort string) (int, error) {
-	args := []string{"-nNT", "-L", fmt.Sprintf("%s:localhost:%s", localPort, serverPort), i.GetSSHTarget()}
+	keyFile := sshDefaultKey
 	if pk, ok := os.LookupEnv("JENKINS_GCE_SSH_PRIVATE_KEY_FILE"); ok {
 		klog.V(4).Infof("Running on Jenkins, using special private key file at %v", pk)
-		args = append([]string{"-i", pk}, args...)
-	} else {
-		args = append([]string{"-i", sshDefaultKey}, args...)
+		keyFile = pk
 	}
-	args = append(strings.Split(sshOption, " "), args...)
+	args := sshTunnelArgs(localPort, serverPort, i.GetSSHTarget(), keyFile)
 	cmd := exec.Command("ssh", args...)
 	err := cmd.Start()
 	if err != nil {
