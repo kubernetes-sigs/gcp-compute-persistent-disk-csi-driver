@@ -128,6 +128,7 @@ func SetupNewDriverAndClient(instance *InstanceInfo, config *ClientConfig) (*Tes
 	client := CreateCSIClient(fmt.Sprintf("127.0.0.1:%s", config.Port))
 	err = client.AssertCSIConnection()
 	if err != nil {
+		_ = client.CloseConn()
 		cleanupTunnel()
 		return nil, fmt.Errorf("asserting csi connection failed with: %v", err.Error())
 	}

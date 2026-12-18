@@ -29,6 +29,7 @@ import (
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 )
 
@@ -86,9 +87,9 @@ func TestSSHTunnelArgs(t *testing.T) {
 
 func newTestCSIClient(t *testing.T, endpoint string) *CsiClient {
 	t.Helper()
-	conn, err := grpc.Dial(endpoint, grpc.WithInsecure())
+	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
-		t.Fatalf("grpc.Dial(%q) failed: %v", endpoint, err)
+		t.Fatalf("grpc.NewClient(%q) failed: %v", endpoint, err)
 	}
 	t.Cleanup(func() {
 		_ = conn.Close()
@@ -97,6 +98,13 @@ func newTestCSIClient(t *testing.T, endpoint string) *CsiClient {
 		conn:       conn,
 		nodeClient: csipb.NewNodeClient(conn),
 		endpoint:   endpoint,
+	}
+}
+
+func TestCloseConnNilSafe(t *testing.T) {
+	client := CreateCSIClient("127.0.0.1:0")
+	if err := client.CloseConn(); err != nil {
+		t.Fatalf("CloseConn() on unconnected client = %v, want nil", err)
 	}
 }
 
