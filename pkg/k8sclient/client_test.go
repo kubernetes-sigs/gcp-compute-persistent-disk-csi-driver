@@ -807,7 +807,7 @@ func TestGetClient(t *testing.T) {
 		}
 	})
 
-	t.Run("returns error when --kubeconfig points to a missing file", func(t *testing.T) {
+	t.Run("returns error without NoKubernetesError when --kubeconfig points to a missing file", func(t *testing.T) {
 		clearKubernetesEnv(t)
 		setKubeconfigFlag(t, filepath.Join(t.TempDir(), "missing-kubeconfig"))
 
@@ -815,8 +815,22 @@ func TestGetClient(t *testing.T) {
 		if err == nil {
 			t.Fatalf("GetClient() = %v, nil; want error", client)
 		}
-		if !errors.Is(err, NoKubernetesError) {
-			t.Errorf("GetClient() error = %v; want error wrapping NoKubernetesError", err)
+		if errors.Is(err, NoKubernetesError) {
+			t.Errorf("GetClient() error = %v; want error NOT wrapping NoKubernetesError when --kubeconfig is explicitly set", err)
+		}
+	})
+
+	t.Run("returns error without NoKubernetesError when KUBECONFIG points to a missing file", func(t *testing.T) {
+		clearKubernetesEnv(t)
+		setKubeconfigFlag(t, "")
+		t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "missing-kubeconfig"))
+
+		client, err := GetClient()
+		if err == nil {
+			t.Fatalf("GetClient() = %v, nil; want error", client)
+		}
+		if errors.Is(err, NoKubernetesError) {
+			t.Errorf("GetClient() error = %v; want error NOT wrapping NoKubernetesError when KUBECONFIG is explicitly set", err)
 		}
 	})
 }
