@@ -28,17 +28,25 @@ import (
 
 	sanity "github.com/kubernetes-csi/csi-test/v5/pkg/sanity"
 	compute "google.golang.org/api/compute/v1"
+	"k8s.io/client-go/kubernetes"
 	common "sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/common"
 	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/deviceutils"
 	gce "sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/gce-cloud-provider/compute"
 	metadataservice "sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/gce-cloud-provider/metadata"
 	driver "sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/gce-pd-csi-driver"
+	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/k8sclient"
 	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/linkcache"
 	mountmanager "sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/mount-manager"
 	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/parameters"
 )
 
 func TestSanity(t *testing.T) {
+	oldGetClient := k8sclient.GetClient
+	t.Cleanup(func() { k8sclient.GetClient = oldGetClient })
+	k8sclient.GetClient = func() (kubernetes.Interface, error) {
+		return nil, k8sclient.NoKubernetesError
+	}
+
 	// Set up variables
 	driverName := "test-driver"
 	project := "test-project"

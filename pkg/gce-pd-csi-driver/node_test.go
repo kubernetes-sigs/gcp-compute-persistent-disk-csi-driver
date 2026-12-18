@@ -36,10 +36,12 @@ import (
 	"google.golang.org/protobuf/testing/protocmp"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/mount-utils"
 	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/constants"
 	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/deviceutils"
 	metadataservice "sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/gce-cloud-provider/metadata"
+	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/k8sclient"
 	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/linkcache"
 	mountmanager "sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/mount-manager"
 )
@@ -2044,6 +2046,12 @@ func TestGetDiskTypeLabels(t *testing.T) {
 }
 
 func TestNodeGetInfo(t *testing.T) {
+	oldGetClient := k8sclient.GetClient
+	t.Cleanup(func() { k8sclient.GetClient = oldGetClient })
+	k8sclient.GetClient = func() (kubernetes.Interface, error) {
+		return nil, k8sclient.NoKubernetesError
+	}
+
 	const (
 		machineType = "n1-standard-4"
 		zone        = "us-central1-b"

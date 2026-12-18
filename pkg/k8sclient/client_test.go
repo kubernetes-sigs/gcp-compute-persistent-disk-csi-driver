@@ -18,7 +18,18 @@ package k8sclient
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"flag"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,6 +44,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/clientcmd"
 )
 
 const testAnnotationKey = "pdcsi.gke.io/disk-type-conversion-operation"
@@ -633,6 +645,178 @@ func TestUpdatePVAnnotations(t *testing.T) {
 		}
 		if got := getAnnotations(context.Background(), t, clientset, "test-pv")[testAnnotationKey]; got != "newer-operation" {
 			t.Errorf("Annotation %s = %q; want it left as %q", testAnnotationKey, got, "newer-operation")
+		}
+	})
+}
+
+func setKubeconfigFlag(t *testing.T, value string) {
+	t.Helper()
+	f := flag.CommandLine.Lookup("kubeconfig")
+	if f == nil {
+		t.Fatal("expected --kubeconfig flag to be registered on flag.CommandLine")
+	}
+	orig := f.Value.String()
+	if err := flag.CommandLine.Set("kubeconfig", value); err != nil {
+		t.Fatalf("failed to set --kubeconfig flag to %q: %v", value, err)
+	}
+	t.Cleanup(func() {
+		if err := flag.CommandLine.Set("kubeconfig", orig); err != nil {
+			t.Errorf("failed to restore --kubeconfig flag to %q: %v", orig, err)
+		}
+	})
+}
+
+func clearKubernetesEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("KUBECONFIG", "")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "")
+	emptyHome := t.TempDir()
+	t.Setenv("HOME", emptyHome)
+	origHomeFile := clientcmd.RecommendedHomeFile
+	clientcmd.RecommendedHomeFile = filepath.Join(emptyHome, ".kube", "config")
+	t.Cleanup(func() {
+		clientcmd.RecommendedHomeFile = origHomeFile
+	})
+}
+
+func writeTestKubeconfig(t *testing.T, srv *httptest.Server, token string) string {
+	t.Helper()
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	caData := base64.StdEncoding.EncodeToString(caPEM)
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	content := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: test-cluster
+  cluster:
+    server: %s
+    certificate-authority-data: %s
+contexts:
+- name: test-context
+  context:
+    cluster: test-cluster
+    user: test-user
+current-context: test-context
+users:
+- name: test-user
+  user:
+    token: %s
+`, srv.URL, caData, token)
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatalf("failed to write kubeconfig %s: %v", path, err)
+	}
+	return path
+}
+
+func startFakePVServer(t *testing.T, expectedToken string, pv *v1.PersistentVolume) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var hits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if got := r.Header.Get("Authorization"); got != "Bearer "+expectedToken {
+			http.Error(w, fmt.Sprintf("unexpected Authorization header %q", got), http.StatusUnauthorized)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/persistentvolumes/"+pv.Name {
+			w.Header().Set("Content-Type", "application/json")
+			resp := pv.DeepCopy()
+			resp.APIVersion = "v1"
+			resp.Kind = "PersistentVolume"
+			if err := json.NewEncoder(w).Encode(resp); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+			}
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &hits
+}
+
+func TestGetClient(t *testing.T) {
+	pv := newPV("test-pv", map[string]string{testAnnotationKey: "Pending"})
+
+	t.Run("loads config from --kubeconfig flag", func(t *testing.T) {
+		clearKubernetesEnv(t)
+		srv, hits := startFakePVServer(t, "flag-token", pv)
+		setKubeconfigFlag(t, writeTestKubeconfig(t, srv, "flag-token"))
+
+		val, exists, err := GetPVAnnotation(context.Background(), "test-pv", testAnnotationKey)
+		if err != nil {
+			t.Fatalf("GetPVAnnotation with --kubeconfig failed: %v", err)
+		}
+		if !exists || val != "Pending" {
+			t.Fatalf("GetPVAnnotation = (%q, %v); want (\"Pending\", true)", val, exists)
+		}
+		if hits.Load() == 0 {
+			t.Errorf("expected request to hit kubeconfig API server, got 0 hits")
+		}
+	})
+
+	t.Run("prefers --kubeconfig flag over KUBECONFIG env var", func(t *testing.T) {
+		clearKubernetesEnv(t)
+		t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "nonexistent-env-kubeconfig"))
+		srv, hits := startFakePVServer(t, "flag-token", pv)
+		setKubeconfigFlag(t, writeTestKubeconfig(t, srv, "flag-token"))
+
+		client, err := GetClient()
+		if err != nil {
+			t.Fatalf("GetClient with --kubeconfig failed: %v", err)
+		}
+		gotPV, err := client.CoreV1().PersistentVolumes().Get(context.Background(), "test-pv", metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("PersistentVolumes().Get() failed: %v", err)
+		}
+		if gotPV.Name != "test-pv" {
+			t.Errorf("got PV %q; want %q", gotPV.Name, "test-pv")
+		}
+		if hits.Load() == 0 {
+			t.Errorf("expected request to hit kubeconfig API server, got 0 hits")
+		}
+	})
+
+	t.Run("falls back to KUBECONFIG env var when --kubeconfig is unset", func(t *testing.T) {
+		clearKubernetesEnv(t)
+		setKubeconfigFlag(t, "")
+		srv, hits := startFakePVServer(t, "env-token", pv)
+		t.Setenv("KUBECONFIG", writeTestKubeconfig(t, srv, "env-token"))
+
+		client, err := GetClient()
+		if err != nil {
+			t.Fatalf("GetClient with KUBECONFIG env failed: %v", err)
+		}
+		if _, err := client.CoreV1().PersistentVolumes().Get(context.Background(), "test-pv", metav1.GetOptions{}); err != nil {
+			t.Fatalf("PersistentVolumes().Get() failed: %v", err)
+		}
+		if hits.Load() == 0 {
+			t.Errorf("expected request to hit KUBECONFIG API server, got 0 hits")
+		}
+	})
+
+	t.Run("returns NoKubernetesError when no kubernetes config is available", func(t *testing.T) {
+		clearKubernetesEnv(t)
+		setKubeconfigFlag(t, "")
+
+		client, err := GetClient()
+		if err == nil {
+			t.Fatalf("GetClient() = %v, nil; want error wrapping NoKubernetesError", client)
+		}
+		if !errors.Is(err, NoKubernetesError) {
+			t.Errorf("GetClient() error = %v; want error wrapping NoKubernetesError", err)
+		}
+	})
+
+	t.Run("returns error when --kubeconfig points to a missing file", func(t *testing.T) {
+		clearKubernetesEnv(t)
+		setKubeconfigFlag(t, filepath.Join(t.TempDir(), "missing-kubeconfig"))
+
+		client, err := GetClient()
+		if err == nil {
+			t.Fatalf("GetClient() = %v, nil; want error", client)
+		}
+		if !errors.Is(err, NoKubernetesError) {
+			t.Errorf("GetClient() error = %v; want error wrapping NoKubernetesError", err)
 		}
 	})
 }
