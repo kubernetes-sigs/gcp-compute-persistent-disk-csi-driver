@@ -37,8 +37,10 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/constants"
+	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/k8sclient"
 	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/parameters"
 )
 
@@ -874,6 +876,12 @@ func TestGetHyperdiskAccessModeFromCapabilities(t *testing.T) {
 }
 
 func TestIsDataCacheEnabledNodePool(t *testing.T) {
+	oldGetClient := k8sclient.GetClient
+	t.Cleanup(func() { k8sclient.GetClient = oldGetClient })
+	k8sclient.GetClient = func() (kubernetes.Interface, error) {
+		return nil, k8sclient.NoKubernetesError
+	}
+
 	for _, tc := range []struct {
 		name                 string
 		nodeName             string
