@@ -2,6 +2,7 @@ package afero
 
 import (
 	"os"
+	"path/filepath"
 	"regexp"
 	"syscall"
 	"time"
@@ -10,7 +11,6 @@ import (
 // The RegexpFs filters files (not directories) by regular expression. Only
 // files matching the given regexp will be allowed, all others get a ENOENT error (
 // "No such file or directory").
-//
 type RegexpFs struct {
 	re     *regexp.Regexp
 	source Fs
@@ -29,7 +29,7 @@ func (r *RegexpFs) matchesName(name string) error {
 	if r.re == nil {
 		return nil
 	}
-	if r.re.MatchString(name) {
+	if r.re.MatchString(filepath.Base(name)) {
 		return nil
 	}
 	return syscall.ENOENT
@@ -117,7 +117,13 @@ func (r *RegexpFs) Remove(name string) error {
 
 func (r *RegexpFs) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
 	if err := r.dirOrMatches(name); err != nil {
-		return nil, err
+		if flag&os.O_CREATE == 0 || !os.IsNotExist(err) {
+			return nil, err
+		}
+		// A missing file may be created, but its name must still match the filter.
+		if err := r.matchesName(name); err != nil {
+			return nil, err
+		}
 	}
 	return r.source.OpenFile(name, flag, perm)
 }
