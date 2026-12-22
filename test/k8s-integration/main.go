@@ -591,7 +591,7 @@ func handle() error {
 			}
 		}
 		// Run volume modify tests
-		if len(scForVac) > 0 {
+		if len(scForVac) > 0 && !strings.Contains(testParams.testSkip, "VolumeAttributesClass") {
 			testParams.storageClassFile = scForVac
 			for _, vacFile := range applicableVacFiles {
 				outputDir := strings.TrimSuffix(vacFile, ".yaml")
@@ -660,7 +660,9 @@ func generateGCETestSkip(testParams *testParameters) string {
 	if v.LessThan(apimachineryversion.MustParseSemantic("1.20.0")) {
 		skipString = skipString + "|fsgroupchangepolicy"
 	}
-	if v.LessThan(apimachineryversion.MustParseSemantic("1.31.0")) {
+	// VolumeAttributesClass storage.k8s.io/v1beta1 was added in 1.31 and removed in 1.37.
+	// release-1.20 sidecars only support v1beta1.
+	if v.LessThan(apimachineryversion.MustParseSemantic("1.31.0")) || v.Major() > 1 || (v.Major() == 1 && v.Minor() >= 37) {
 		skipString = skipString + "|VolumeAttributesClass"
 	}
 
@@ -690,8 +692,9 @@ func generateGKETestSkip(testParams *testParameters) string {
 		skipString = skipString + "|should.provision.correct.filesystem.size.when.restoring.snapshot.to.larger.size.pvc"
 	}
 
-	// VolumeAttributesClasses were promoted to beta in 1.31, but is not supported on managed driver.
-	if curVer.lessThan(mustParseVersion("1.31.0")) || testParams.useGKEManagedDriver {
+	// VolumeAttributesClass storage.k8s.io/v1beta1 was added in 1.31 and removed in 1.37,
+	// and is not supported on the managed driver.
+	if curVer.lessThan(mustParseVersion("1.31.0")) || curVer.major() > 1 || (curVer.major() == 1 && curVer.minor() >= 37) || testParams.useGKEManagedDriver {
 		skipString = skipString + "|VolumeAttributesClass"
 	}
 
