@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
+	"os"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
@@ -16,9 +18,10 @@ import (
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
+	"sigs.k8s.io/controller-runtime/pkg/client/config"
 )
 
 // EventComponent identifies the GCE PD CSI driver as the source of the events
@@ -34,15 +37,33 @@ var (
 
 	NoKubernetesError = errors.New("No k8s config found")
 
+	// GetClient returns a Kubernetes clientset loaded via controller-runtime's
+	// config.GetConfig(), which registers the --kubeconfig flag on flag.CommandLine
+	// and resolves credentials in order: --kubeconfig (needed by out-of-cluster
+	// control-plane static pods), KUBECONFIG, in-cluster service account config
+	// (when neither is set), and $HOME/.kube/config. When neither --kubeconfig nor
+	// KUBECONFIG is explicitly set, config errors are wrapped with NoKubernetesError
+	// so non-Kubernetes fallback paths work without masking explicit misconfiguration.
+	//
 	// For testing purposes, this function can be overridden to return a fake client.
 	GetClient = func() (kubernetes.Interface, error) {
-		cfg, err := rest.InClusterConfig()
+		cfg, err := config.GetConfig()
 		if err != nil {
+			if hasExplicitKubeconfig() {
+				return nil, err
+			}
 			return nil, fmt.Errorf("%w: %w", NoKubernetesError, err)
 		}
 		return kubernetes.NewForConfig(cfg)
 	}
 )
+
+func hasExplicitKubeconfig() bool {
+	if f := flag.CommandLine.Lookup(config.KubeconfigFlagName); f != nil && f.Value.String() != "" {
+		return true
+	}
+	return os.Getenv(clientcmd.RecommendedConfigPathEnvVar) != ""
+}
 
 func GetNodeWithRetry(ctx context.Context, nodeName string) (*v1.Node, error) {
 	if nodeName == "" {
