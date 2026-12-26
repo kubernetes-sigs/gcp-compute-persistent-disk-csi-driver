@@ -1622,6 +1622,8 @@ func (cloud *CloudProvider) waitForImageCreation(ctx context.Context, project, i
 
 	for {
 		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		case <-ticker.C:
 			klog.V(6).Infof("Checking GCE Image %s.", imageName)
 			image, err := cloud.GetImage(ctx, project, imageName)
@@ -1838,6 +1840,8 @@ func (cloud *CloudProvider) waitForSnapshotCreation(ctx context.Context, project
 
 	for {
 		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		case <-ticker.C:
 			klog.V(6).Infof("Checking GCE Snapshot %s.", snapshotName)
 			snapshot, err := cloud.GetSnapshot(ctx, project, snapshotName)

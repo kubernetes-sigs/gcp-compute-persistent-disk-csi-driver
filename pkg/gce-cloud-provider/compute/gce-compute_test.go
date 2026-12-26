@@ -19,12 +19,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/GoogleCloudPlatform/k8s-cloud-provider/pkg/cloud/meta"
 	computebeta "google.golang.org/api/compute/v0.beta"
@@ -774,6 +777,53 @@ func TestGCEErrorReasonPrefersErrorInfo(t *testing.T) {
 	}
 	if got := GCEErrorReason(errors.New("not an API error")); got != "" {
 		t.Errorf("GCEErrorReason = %q; want empty for a non-API error", got)
+	}
+}
+
+type computeTestTransport func(*http.Request) string
+
+func (f computeTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Request: req, Body: io.NopCloser(strings.NewReader(f(req)))}, nil
+}
+
+func testComputeProvider(t *testing.T, respond computeTestTransport) *CloudProvider {
+	t.Helper()
+	cp, err := NewCloudProviderFromHTTPClient(t.Context(), &http.Client{Transport: respond}, CloudProviderOptions{Project: "p", Zone: "z"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cp
+}
+
+func TestCanceledSnapshotWaits(t *testing.T) {
+	for _, kind := range []string{"snapshot", "image"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				calls := 0
+				cp := testComputeProvider(t, func(*http.Request) string {
+					calls++
+					time.AfterFunc(time.Millisecond, cancel)
+					if kind == "image" {
+						return `{"status":"PENDING"}`
+					}
+					return `{"status":"CREATING"}`
+				})
+				start := time.Now()
+				var err error
+				switch kind {
+				case "snapshot":
+					_, err = cp.waitForSnapshotCreation(ctx, "p", "s")
+				case "image":
+					_, err = cp.waitForImageCreation(ctx, "p", "i")
+
+				}
+				if calls != 1 || !errors.Is(err, context.Canceled) || time.Since(start) > time.Second+time.Millisecond {
+					t.Fatalf("got %d calls in %s, error %v", calls, time.Since(start), err)
+				}
+			})
+		})
 	}
 }
 
