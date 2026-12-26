@@ -1327,7 +1327,7 @@ func (cloud *CloudProvider) waitForLongRunningZonalOp(ctx context.Context, proje
 }
 
 func (cloud *CloudProvider) waitForZonalOpWithBackoff(ctx context.Context, project, opName string, zone string, backoff wait.Backoff) error {
-	return wait.ExponentialBackoff(backoff, func() (bool, error) {
+	return wait.ExponentialBackoffWithContext(ctx, backoff, func(ctx context.Context) (bool, error) {
 		waitOp, err := cloud.service.ZoneOperations.Wait(project, zone, opName).Context(ctx).Do()
 		// In case of service unavailable do not propagate the error so ExponentialBackoff will retry
 		if err != nil && waitOp != nil && waitOp.HttpErrorStatusCode == 503 {
@@ -1344,7 +1344,7 @@ func (cloud *CloudProvider) waitForZonalOpWithBackoff(ctx context.Context, proje
 }
 
 func (cloud *CloudProvider) waitForRegionalOp(ctx context.Context, project, opName string, region string) error {
-	return wait.ExponentialBackoff(WaitForOpBackoff, func() (bool, error) {
+	return wait.ExponentialBackoffWithContext(ctx, WaitForOpBackoff, func(ctx context.Context) (bool, error) {
 		waitOp, err := cloud.service.RegionOperations.Wait(project, region, opName).Context(ctx).Do()
 		// In case of service unavailable do not propagate the error so ExponentialBackoff will retry
 		if err != nil && waitOp != nil && waitOp.HttpErrorStatusCode == 503 {
@@ -1365,7 +1365,7 @@ func (cloud *CloudProvider) waitForRegionalOp(ctx context.Context, project, opNa
 }
 
 func (cloud *CloudProvider) waitForGlobalOp(ctx context.Context, project, opName string) error {
-	return wait.ExponentialBackoff(WaitForOpBackoff, func() (bool, error) {
+	return wait.ExponentialBackoffWithContext(ctx, WaitForOpBackoff, func(ctx context.Context) (bool, error) {
 		waitOp, err := cloud.service.GlobalOperations.Wait(project, opName).Context(ctx).Do()
 		// In case of service unavailable do not propagate the error so ExponentialBackoff will retry
 		if err != nil && waitOp != nil && waitOp.HttpErrorStatusCode == 503 {
@@ -1384,7 +1384,7 @@ func (cloud *CloudProvider) waitForGlobalOp(ctx context.Context, project, opName
 func (cloud *CloudProvider) waitForAttachOnInstance(ctx context.Context, project string, volKey *meta.Key, instanceZone, instanceName string) error {
 	klog.V(5).Infof("Waiting for attach of disk %v to instance %v to complete...", volKey.Name, instanceName)
 	start := time.Now()
-	return wait.ExponentialBackoff(AttachDiskBackoff, func() (bool, error) {
+	return wait.ExponentialBackoffWithContext(ctx, AttachDiskBackoff, func(ctx context.Context) (bool, error) {
 		klog.V(6).Infof("Polling instances.get for attach of disk %v to instance %v to complete for %v", volKey.Name, instanceName, time.Since(start))
 		instance, err := cloud.GetInstanceOrError(ctx, project, instanceZone, instanceName)
 		if err != nil {
@@ -1412,7 +1412,7 @@ func (cloud *CloudProvider) waitForAttachOnInstance(ctx context.Context, project
 func (cloud *CloudProvider) waitForAttachOnDisk(ctx context.Context, project string, volKey *meta.Key, instanceZone, instanceName string) error {
 	klog.V(5).Infof("Waiting for attach of disk %v to instance %v to complete...", volKey.Name, instanceName)
 	start := time.Now()
-	return wait.ExponentialBackoff(AttachDiskBackoff, func() (bool, error) {
+	return wait.ExponentialBackoffWithContext(ctx, AttachDiskBackoff, func(ctx context.Context) (bool, error) {
 		klog.V(6).Infof("Polling disks.get for attach of disk %v to instance %v to complete for %v", volKey.Name, instanceName, time.Since(start))
 		disk, err := cloud.GetDisk(ctx, project, volKey)
 		if err != nil {

@@ -19,12 +19,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/GoogleCloudPlatform/k8s-cloud-provider/pkg/cloud/meta"
 	computebeta "google.golang.org/api/compute/v0.beta"
@@ -756,6 +759,48 @@ func TestUpdateDiskError(t *testing.T) {
 			if got := status.Code(updateDiskError(volKey, tc.err)); got != tc.expCode {
 				t.Errorf("updateDiskError(%v) code = %v; want %v", tc.err, got, tc.expCode)
 			}
+		})
+	}
+}
+
+type backoffTransport struct {
+	calls  int
+	cancel context.CancelFunc
+}
+
+func (tr *backoffTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	tr.calls++
+	// Cancel during the retry delay, after the first response has returned.
+	time.AfterFunc(time.Millisecond, tr.cancel)
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Request:    req,
+		Body:       io.NopCloser(strings.NewReader(`{"status":"CREATING"}`)),
+	}, nil
+}
+
+func TestCanceledBackoff(t *testing.T) {
+	for _, kind := range []string{"operation", "attach"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				tr := &backoffTransport{cancel: cancel}
+				cp, err := NewCloudProviderFromHTTPClient(t.Context(), &http.Client{Transport: tr}, CloudProviderOptions{Project: "p", Zone: "z"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				start := time.Now()
+				switch kind {
+				case "operation":
+					err = cp.waitForZonalOp(ctx, "p", "op", "z")
+				case "attach":
+					err = cp.waitForAttachOnDisk(ctx, "p", meta.ZonalKey("d", "z"), "z", "vm")
+				}
+				if tr.calls != 1 || !errors.Is(err, context.Canceled) || time.Since(start) > time.Millisecond {
+					t.Fatalf("got %d calls in %s, error %v", tr.calls, time.Since(start), err)
+				}
+			})
 		})
 	}
 }
