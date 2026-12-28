@@ -546,6 +546,13 @@ func regenerateVolumeGroupUuid(vgName, configFilter string) error {
 
 func ValidateDataCacheConfig(dataCacheMode string, dataCacheSize string, ctx context.Context) error {
 	if dataCacheMode != "" && dataCacheSize != "" {
+		if dataCacheMode != "writeback" && dataCacheMode != "writethrough" {
+			return fmt.Errorf("invalid data-cache-mode %q: must be \"writeback\" or \"writethrough\"", dataCacheMode)
+		}
+		sizeGB, err := strconv.Atoi(dataCacheSize)
+		if err != nil || sizeGB <= 0 {
+			return fmt.Errorf("invalid data-cache-size %q: must be a positive integer", dataCacheSize)
+		}
 		isAlreadyRaided, err := IsRaided()
 		if err != nil {
 			return fmt.Errorf("Local SSDs are not setup for caching; got error: %v", err)
