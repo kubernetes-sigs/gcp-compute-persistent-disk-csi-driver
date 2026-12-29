@@ -523,6 +523,101 @@ func TestNodeGetVolumeLimits(t *testing.T) {
 			expVolumeLimit: z4dMetalHyperdiskLimit,
 		},
 		{
+			name:           "m4-hypermem-2",
+			machineType:    "m4-hypermem-2",
+			expVolumeLimit: 7,
+		},
+		{
+			name:           "m4-hypermem-8",
+			machineType:    "m4-hypermem-8",
+			expVolumeLimit: 7,
+		},
+		{
+			name:           "m4-hypermem-16",
+			machineType:    "m4-hypermem-16",
+			expVolumeLimit: 15,
+		},
+		{
+			name:           "m4-megamem-28",
+			machineType:    "m4-megamem-28",
+			expVolumeLimit: 31,
+		},
+		{
+			name:           "m4-hypermem-32",
+			machineType:    "m4-hypermem-32",
+			expVolumeLimit: 31,
+		},
+		{
+			name:           "m4-ultramem-56",
+			machineType:    "m4-ultramem-56",
+			expVolumeLimit: 31,
+		},
+		{
+			name:           "m4-hypermem-64",
+			machineType:    "m4-hypermem-64",
+			expVolumeLimit: 31,
+		},
+		{
+			name:           "m4-megamem-112",
+			machineType:    "m4-megamem-112",
+			expVolumeLimit: 63,
+		},
+		{
+			name:           "m4-ultramem-112",
+			machineType:    "m4-ultramem-112",
+			expVolumeLimit: 63,
+		},
+		{
+			name:           "m4-megamem-224",
+			machineType:    "m4-megamem-224",
+			expVolumeLimit: 127,
+		},
+		{
+			name:           "m4-ultramem-224",
+			machineType:    "m4-ultramem-224",
+			expVolumeLimit: 127,
+		},
+		{
+			name:           "m4n-hypermem-2",
+			machineType:    "m4n-hypermem-2",
+			expVolumeLimit: 7,
+		},
+		{
+			name:           "m4n-hypermem-8",
+			machineType:    "m4n-hypermem-8",
+			expVolumeLimit: 7,
+		},
+		{
+			name:           "m4n-hypermem-16",
+			machineType:    "m4n-hypermem-16",
+			expVolumeLimit: 15,
+		},
+		{
+			name:           "m4n-megamem-28",
+			machineType:    "m4n-megamem-28",
+			expVolumeLimit: 31,
+		},
+		{
+			name:           "m4n-ultramem-56",
+			machineType:    "m4n-ultramem-56",
+			expVolumeLimit: 31,
+		},
+		{
+			name:           "m4n-hypermem-64",
+			machineType:    "m4n-hypermem-64",
+			expVolumeLimit: 31,
+		},
+		{
+			name:           "m4n-megamem-112",
+			machineType:    "m4n-megamem-112",
+			expVolumeLimit: 63,
+		},
+		{
+			name:           "m4n-ultramem-224",
+			machineType:    "m4n-ultramem-224",
+			expVolumeLimit: 127,
+		},
+		{
 			name:           "invalid gen4 machine type",
 			machineType:    "n4-highcpu-4xyz",
 			expVolumeLimit: volumeLimitBig,
