@@ -67,6 +67,8 @@ type FakeCloudProvider struct {
 
 	// marker to set disk status during InsertDisk operation.
 	mockDiskStatus string
+
+	SetDiskLabelsAsyncCalls int
 }
 
 type ConversionTestParams struct {
@@ -362,6 +364,11 @@ func (cloud *FakeCloudProvider) SetDiskLabels(ctx context.Context, project strin
 	}
 
 	return nil
+}
+
+func (cloud *FakeCloudProvider) SetDiskLabelsAsync(ctx context.Context, project string, volKey *meta.Key, disk *CloudDisk, labels map[string]string) error {
+	cloud.SetDiskLabelsAsyncCalls++
+	return cloud.SetDiskLabels(ctx, project, volKey, disk, labels)
 }
 
 func (cloud *FakeCloudProvider) GetDiskTypeURI(project string, volKey *meta.Key, diskType string) string {

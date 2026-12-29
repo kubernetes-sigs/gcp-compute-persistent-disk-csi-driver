@@ -120,6 +120,7 @@ type GCECompute interface {
 	ConvertDisk(ctx context.Context, project string, volKey *meta.Key, instanceName, instanceZone string, quickConversionOnly bool) error
 	SetDiskAccessMode(ctx context.Context, project string, volKey *meta.Key, accessMode string) error
 	SetDiskLabels(ctx context.Context, project string, volKey *meta.Key, disk *CloudDisk, labels map[string]string) error
+	SetDiskLabelsAsync(ctx context.Context, project string, volKey *meta.Key, disk *CloudDisk, labels map[string]string) error
 	ListCompatibleDiskTypeZones(ctx context.Context, project string, zones []string, diskType string) ([]string, error)
 	GetDiskSourceURI(project string, volKey *meta.Key) string
 	GetDiskTypeURI(project string, volKey *meta.Key, diskType string) string
@@ -1026,6 +1027,15 @@ func (cloud *CloudProvider) SetDiskAccessMode(ctx context.Context, project strin
 }
 
 func (cloud *CloudProvider) SetDiskLabels(ctx context.Context, project string, volKey *meta.Key, disk *CloudDisk, labels map[string]string) error {
+	return cloud.setDiskLabels(ctx, project, volKey, disk, labels, true)
+}
+
+// SetDiskLabelsAsync updates disk labels without waiting for the GCE operation to complete.
+func (cloud *CloudProvider) SetDiskLabelsAsync(ctx context.Context, project string, volKey *meta.Key, disk *CloudDisk, labels map[string]string) error {
+	return cloud.setDiskLabels(ctx, project, volKey, disk, labels, false)
+}
+
+func (cloud *CloudProvider) setDiskLabels(ctx context.Context, project string, volKey *meta.Key, disk *CloudDisk, labels map[string]string, waitForOp bool) error {
 	switch volKey.Type() {
 	case meta.Zonal:
 		setLabelsReq := &computev1.ZoneSetLabelsRequest{
@@ -1038,9 +1048,11 @@ func (cloud *CloudProvider) SetDiskLabels(ctx context.Context, project string, v
 		}
 		klog.V(5).Infof("SetDiskLabels operation %s for disk %s", op.Name, volKey.Name)
 
-		err = cloud.waitForZonalOp(ctx, project, op.Name, volKey.Zone)
-		if err != nil {
-			return fmt.Errorf("failed waiting for op for zonal disk label update for %v: %w", volKey, err)
+		if waitForOp {
+			err = cloud.waitForZonalOp(ctx, project, op.Name, volKey.Zone)
+			if err != nil {
+				return fmt.Errorf("failed waiting for op for zonal disk label update for %v: %w", volKey, err)
+			}
 		}
 	case meta.Regional:
 		setLabelsReq := &computev1.RegionSetLabelsRequest{
@@ -1053,9 +1065,11 @@ func (cloud *CloudProvider) SetDiskLabels(ctx context.Context, project string, v
 		}
 		klog.V(5).Infof("SetDiskLabels operation %s for disk %s", op.Name, volKey.Name)
 
-		err = cloud.waitForRegionalOp(ctx, project, op.Name, volKey.Region)
-		if err != nil {
-			return fmt.Errorf("failed waiting for op for regional disk label update for %v: %w", volKey, err)
+		if waitForOp {
+			err = cloud.waitForRegionalOp(ctx, project, op.Name, volKey.Region)
+			if err != nil {
+				return fmt.Errorf("failed waiting for op for regional disk label update for %v: %w", volKey, err)
+			}
 		}
 	default:
 		return fmt.Errorf("invalid volume key type %v for volume %v", volKey.Type(), volKey.Name)
