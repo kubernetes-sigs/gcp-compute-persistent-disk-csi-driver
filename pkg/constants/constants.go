@@ -224,3 +224,13 @@ var Z4DMachineHyperdiskAttachLimitMap = []MachineHyperdiskLimit{
 	{Max: 383, Value: 63},
 	{Max: 384, Value: 127},
 }
+
+// M4 and M4N Machine Types - Hyperdisk Balanced Limits
+// doc https://docs.cloud.google.com/compute/docs/memory-optimized-machines
+var M4MachineHyperdiskAttachLimitMap = []MachineHyperdiskLimit{
+	{Max: 15, Value: 7},
+	{Max: 27, Value: 15},
+	{Max: 111, Value: 31},
+	{Max: 223, Value: 63},
+	{Max: 224, Value: 127},
+}
