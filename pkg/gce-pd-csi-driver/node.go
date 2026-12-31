@@ -414,6 +414,10 @@ func (ns *GCENodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStage
 		}
 		configError := ValidateDataCacheConfig(req.GetPublishContext()[constants.ContextDataCacheMode], req.GetPublishContext()[constants.ContextDataCacheSize], ctx)
 		if configError != nil {
+			errStatus, _ := status.FromError(configError)
+			if errStatus.Code() == codes.InvalidArgument {
+				return nil, configError
+			}
 			if ns.DataCacheEnabledNodePool {
 				return nil, status.Error(codes.DataLoss, fmt.Sprintf("Error validate configuration for Data Cache: %v", configError.Error()))
 			}

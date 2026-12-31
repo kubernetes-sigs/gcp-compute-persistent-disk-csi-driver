@@ -175,15 +175,24 @@ func (mm *MetricsManager) registerToServer(s Server, metricsPath string) {
 			ErrorHandling: metrics.ContinueOnError}))
 }
 
-// InitializeHttpHandler sets up a server and creates a handler for metrics and pprof.
-func (mm *MetricsManager) InitializeHttpHandler(address, path string) {
+// newHTTPHandler creates an HTTP mux for metrics and optionally registers pprof handlers.
+func (mm *MetricsManager) newHTTPHandler(path string, enablePprof bool) *http.ServeMux {
 	mux := http.NewServeMux()
 	mm.registerToServer(mux, path)
-	mux.HandleFunc("/debug/pprof/", pprof.Index)
-	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
-	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
-	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
-	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	if enablePprof {
+		mux.HandleFunc("/debug/pprof/", pprof.Index)
+		mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+		mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+		mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+		mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	}
+	return mux
+}
+
+// InitializeHttpHandler sets up a server and creates a handler for metrics and,
+// when enablePprof is true, pprof endpoints under /debug/pprof/.
+func (mm *MetricsManager) InitializeHttpHandler(address, path string, enablePprof bool) {
+	mux := mm.newHTTPHandler(path, enablePprof)
 	go func() {
 		klog.Infof("Metric server listening at %q", address)
 		if err := http.ListenAndServe(address, mux); err != nil {

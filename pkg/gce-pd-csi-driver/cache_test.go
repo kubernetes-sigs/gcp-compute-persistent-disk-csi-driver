@@ -15,6 +15,8 @@ import (
 
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
 	fsnotify "github.com/fsnotify/fsnotify"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/constants"
 )
 
@@ -1614,5 +1616,48 @@ func assertNoUnexpectedLvmStderr(t *testing.T, contextLabel, stderr string) {
 			continue
 		}
 		t.Errorf("%s produced unexpected stderr diagnostic %q\nfull stderr:\n%s", contextLabel, trimmed, stderr)
+	}
+}
+
+func TestValidateDataCacheConfig(t *testing.T) {
+	origRunMdadm := runMdadm
+	defer func() { runMdadm = origRunMdadm }()
+	runMdadm = func(args ...string) ([]byte, error) {
+		return []byte("ARRAY /dev/md/csi-driver-data-cache metadata=1.2 name=node:csi-driver-data-cache UUID=00000000:00000000:00000000:00000000\n"), nil
+	}
+
+	testCases := []struct {
+		name     string
+		mode     string
+		size     string
+		wantErr  bool
+		wantCode codes.Code
+	}{
+		{name: "valid writeback", mode: "writeback", size: "100", wantErr: false},
+		{name: "valid writethrough", mode: "writethrough", size: "50", wantErr: false},
+		{name: "invalid mode", mode: "invalid;id", size: "50", wantErr: true, wantCode: codes.InvalidArgument},
+		{name: "leading plus size", mode: "writeback", size: "+50", wantErr: true, wantCode: codes.InvalidArgument},
+		{name: "zero size", mode: "writeback", size: "0", wantErr: true, wantCode: codes.InvalidArgument},
+		{name: "negative size", mode: "writeback", size: "-10", wantErr: true, wantCode: codes.InvalidArgument},
+		{name: "non-numeric size", mode: "writeback", size: "50;id", wantErr: true, wantCode: codes.InvalidArgument},
+		{name: "missing mode and size", mode: "", size: "", wantErr: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateDataCacheConfig(tc.mode, tc.size, context.Background())
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got nil")
+				}
+				if tc.wantCode != codes.OK {
+					if st, ok := status.FromError(err); !ok || st.Code() != tc.wantCode {
+						t.Errorf("got code %v (err=%v), want %v", st.Code(), err, tc.wantCode)
+					}
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
 	}
 }

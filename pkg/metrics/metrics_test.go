@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -227,6 +228,36 @@ func TestMountOperationError(t *testing.T) {
 			got := mountErrorType(tc.err)
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("%s: -want err, +got err\n%s", tc.name, diff)
+			}
+		})
+	}
+}
+
+func TestNewHTTPHandlerPprofGating(t *testing.T) {
+	mm := NewMetricsManager()
+	for _, tc := range []struct {
+		name        string
+		enablePprof bool
+		wantCode    int
+	}{
+		{
+			name:        "pprof disabled returns 404",
+			enablePprof: false,
+			wantCode:    http.StatusNotFound,
+		},
+		{
+			name:        "pprof enabled returns 200",
+			enablePprof: true,
+			wantCode:    http.StatusOK,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := mm.newHTTPHandler("/metrics", tc.enablePprof)
+			req := httptest.NewRequest(http.MethodGet, "/debug/pprof/", nil)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != tc.wantCode {
+				t.Errorf("GET /debug/pprof/ with enablePprof=%v: got status %d, want %d", tc.enablePprof, rec.Code, tc.wantCode)
 			}
 		})
 	}
