@@ -42,7 +42,7 @@ func createServerClient(t *testing.T, mm *metrics.MetricsManager, socketFile str
 
 	metricsPath := "/metrics"
 	metricEndpoint := "localhost:0" // random port
-	mm.InitializeHttpHandler(metricEndpoint, metricsPath)
+	mm.InitializeHttpHandler(metricEndpoint, metricsPath, false)
 	mm.RegisterPDCSIMetric()
 
 	server := NewNonBlockingGRPCServer(false /* enableOtelTracing */, mm)

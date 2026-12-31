@@ -18,6 +18,7 @@ import (
 	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/common"
 	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/constants"
 	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/k8sclient"
+	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/parameters"
 )
 
 const (
@@ -546,12 +547,12 @@ func regenerateVolumeGroupUuid(vgName, configFilter string) error {
 
 func ValidateDataCacheConfig(dataCacheMode string, dataCacheSize string, ctx context.Context) error {
 	if dataCacheMode != "" && dataCacheSize != "" {
-		if dataCacheMode != "writeback" && dataCacheMode != "writethrough" {
-			return fmt.Errorf("invalid data-cache-mode %q: must be \"writeback\" or \"writethrough\"", dataCacheMode)
+		if err := parameters.ValidateDataCacheMode(dataCacheMode); err != nil {
+			return status.Error(codes.InvalidArgument, err.Error())
 		}
-		sizeGB, err := strconv.Atoi(dataCacheSize)
-		if err != nil || sizeGB <= 0 {
-			return fmt.Errorf("invalid data-cache-size %q: must be a positive integer", dataCacheSize)
+		sizeGB, err := strconv.ParseUint(dataCacheSize, 10, 64)
+		if err != nil || sizeGB == 0 {
+			return status.Errorf(codes.InvalidArgument, "invalid data-cache-size %q: must be a positive integer", dataCacheSize)
 		}
 		isAlreadyRaided, err := IsRaided()
 		if err != nil {
