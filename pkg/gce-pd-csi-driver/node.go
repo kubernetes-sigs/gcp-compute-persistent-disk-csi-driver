@@ -968,7 +968,7 @@ func (ns *GCENodeServer) getVolumeLimits(ctx context.Context, node *corev1.Node)
 	}
 
 	// Process gen4 machine attach limits which include vCPUs in the machine type
-	gen4MachineTypesPrefix := []string{"c4a-", "c4-", "c4n-", "n4-", "c4d-", "n4d-", "n4a-", "e4-", "z4d-"}
+	gen4MachineTypesPrefix := []string{"c4a-", "c4-", "c4n-", "n4-", "c4d-", "n4d-", "n4a-", "e4-", "z4d-", "m4-", "m4n-"}
 	for _, gen4Prefix := range gen4MachineTypesPrefix {
 		if strings.HasPrefix(machineType, gen4Prefix) {
 			machineTypeSlice := strings.Split(machineType, "-")
