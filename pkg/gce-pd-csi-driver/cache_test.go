@@ -1623,7 +1623,7 @@ func TestValidateDataCacheConfig(t *testing.T) {
 	origRunMdadm := runMdadm
 	defer func() { runMdadm = origRunMdadm }()
 	runMdadm = func(args ...string) ([]byte, error) {
-		return []byte("/dev/md/csi-driver-data-cache"), nil
+		return []byte("ARRAY /dev/md/csi-driver-data-cache metadata=1.2 name=node:csi-driver-data-cache UUID=00000000:00000000:00000000:00000000\n"), nil
 	}
 
 	testCases := []struct {
